@@ -1,0 +1,63 @@
+{
+  "about": "drumchop: the drum sampler, souped up. A drum engine (base 43) that stands in for the drum sampler: while its option KITS is ALL (shift and COM, T1, PACKS, DRUMCHOP), every drum sound that plays the drum sampler rides it, and T1 shows this page in place of the drum sampler's own (the pack asks the base for the ride itself, through the drum's engine pick, whenever such a sound is loaded; the kit is left as it was); with PICKED, only a sound on which 'drum chop' is picked in the drum's engine list. The page is the drum sampler's own picture (drum2.svg), put together on the unit from its own file. KEY view (the stock page): the key last struck between its in and out rulers, the whole sample above; the knobs and their clicks go on to the unit's own drum sampler. CHOP view (orange click; again to leave, shift and orange click to undo): the whole sample with every key's start; blue TRANSIENT / EVEN / BEAT (the tape's tempo) / LAZY (play key 1, tap the cuts), ochre the amount, grey the map (order, sort dark to bright, shuffle), orange the play mode for all keys (gate unless turned) or KEEP; written live; a mode set by hand on a key stays. The drop key drops a lifted tape cut into the drum sound's sample (op1f_sample_drop) and chops it. A key held and lift copies its record, a key held and drop pastes it. Writes nothing when a kit loads: only when the owner chops, drops, pastes, snaps or moves a key past the sample's end, the drum sound's key records (start, end, play mode; all eight words for a paste), and then silence past the sample's end; changes no place of the firmware. The analysis line of the log carries a sum of the frames analysed.",
+  "name": "drumchop",
+  "version": 9,
+  "interface": 1,
+  "build": "drumchop",
+  "sources": [
+    "drumchop/drumchop.cpp",
+    "drumchop/drumchop_card.s",
+    "drumchop/drumchop_pictures.s"
+  ],
+  "works_with": [],
+  "serves": [],
+  "exports": [],
+  "pictures": [
+    {
+      "name": "drumchop.svg",
+      "file": "drumchop/drumchop.svg.make"
+    }
+  ],
+  "card": {
+    "level": 10,
+    "frame": "drumchop_frame",
+    "pick": null,
+    "pictures": true,
+    "input": "drumchop_input",
+    "folders": [],
+    "asks": [
+      {
+        "kind": "drum engine",
+        "name": "drum chop",
+        "shown": "drumchop_shown"
+      },
+      {
+        "kind": "memory",
+        "name": "work",
+        "bytes": 163840,
+        "align": 4
+      },
+      {
+        "kind": "options",
+        "name": "drumchop",
+        "changed": null,
+        "open": null,
+        "options": [
+          {
+            "name": "kits",
+            "choices": [
+              "all",
+              "picked"
+            ],
+            "first": 0,
+            "category": "packs"
+          }
+        ]
+      }
+    ]
+  },
+  "marks": [],
+  "named": true,
+  "sum": true,
+  "path": null
+}
