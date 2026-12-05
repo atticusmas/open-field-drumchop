@@ -57,11 +57,16 @@ static uint32_t unit_key = 0;                          // the unit's page: the k
 static int32_t unit_knob = -1;
 static bool phys[64];                                  // the keys physically held: the keyboard controller's map
 static bool map_dead = false;                          // a unit whose map never moves (the emulator without its handler)
+static bool knobs_unmapped = false;                    // version 14: a map that follows the keys but not the knobs' presses 61..64
 static uint32_t clip_frames = 0;                       // the clipboard's length
 static const uint32_t HOLDER0 = 0x8c100000u, OBJECT0 = 0x8c200000u;
 static int order_bad = 0;
 
 u32 host_peek32(u32 a) {
+    if (a >= 0x08011684u && a < 0x08011684u + 4096u) {   // TE's sine table (1,024 steps a turn, x 1024), stood in for
+        const double v = std::sin(2.0 * 3.14159265358979 * (double)((a - 0x08011684u) >> 2) / 1024.0) * 1024.0;
+        return (u32)(int32_t)std::lround(v);
+    }
     if (a >= KEY_RECORDS && a < KEY_RECORDS + SLOTS * SLOT_REC_SIZE) return table_mem[(a - KEY_RECORDS) >> 2];
     if (a >= SLOT_SAMPLES && a < SLOT_SAMPLES + 4 * SLOTS) return HOLDER0 + ((a - SLOT_SAMPLES) >> 2) * 16u;
     if (a >= HOLDER0 && a < HOLDER0 + 16 * SLOTS) return OBJECT0 + ((a - HOLDER0) >> 4) * 0x10000u;
@@ -79,7 +84,7 @@ u32 host_peek32(u32 a) {
     if (a == SLOT_NOW) return 4;
     if (a == T_KEY_MAP_LO || a == T_KEY_MAP_HI) {
         uint32_t m = 0;
-        if (!map_dead) for (uint32_t n = 0; n < 32; ++n) if (phys[n + (a == T_KEY_MAP_HI ? 32 : 0)]) m |= 1u << n;
+        if (!map_dead) for (uint32_t n = 0; n < 32; ++n) if (phys[n + (a == T_KEY_MAP_HI ? 32 : 0)] && !(knobs_unmapped && n + (a == T_KEY_MAP_HI ? 32u : 0u) >= 61u)) m |= 1u << n;
         return m;
     }
     if (a == T_CLIP_LENGTH) return clip_frames;
@@ -87,6 +92,9 @@ u32 host_peek32(u32 a) {
     if (a == T_DRUM_PICK) return pick_word;
     return 0;
 }
+static uint16_t canvas_px[224][480];
+static int te_wave_check(uint32_t slot, uint32_t key, uint32_t zoom);
+u32 host_canvas_at(void* cv, int x, int y) { return cv == (void*)canvas_px && x >= 0 && x < 480 && y >= 0 && y < 224 ? canvas_px[y][x] : 0u; }
 u32 host_peek8(u32 a) { return host_peek32(a & ~3u) >> (8 * (a & 3u)) & 0xffu; }
 // The drum's pick, called by the pack (version 6): the base's entry. The engine's id, a drum sound, one that plays the
 // drum sampler: anything else is a fault of the pack's (the base would hand it to the firmware's pick, or refuse it)
@@ -145,7 +153,6 @@ static std::map<std::string, std::string> texts;
 static std::map<std::string, std::vector<int>> moves;
 static std::map<void*, std::string> part_names;
 static int pictures_made = 0, stand_ins = 0, holds_asked = 0, holds_redraw = 0, paints = 0, drops = 0, keeps = 0;
-static uint16_t canvas_px[224][480];
 static char picture_token;
 static int log_lines = 0;
 
@@ -175,8 +182,23 @@ void op1f_move(void* part, const int* m) {
     if (made_text.count(part_names[part])) { std::printf("FAIL: op1f_move on the text part %s, which is a label now\n", part_names[part].c_str()); ++fails; }
     moves[part_names[part]] = std::vector<int>(m, m + 9);
 }
-int op1f_text_set(void*, const char* part, const char* text, int, unsigned) { texts[part] = text; made_text[part] = 1; return 1; }
+static std::map<std::string, unsigned> aligns;              // each text part's alignment, as its first text made it (the base keeps it)
+int op1f_text_set(void*, const char* part, const char* text, int, unsigned align) { if (!made_text.count(part)) aligns[part] = align; texts[part] = text; made_text[part] = 1; return 1; }
+// level 4: the label a text part became, as a part to move (version 11's fine pitch)
+void* op1f_text_node(void*, const char* part) {
+    if (!made_text.count(part)) return nullptr;
+    static std::map<std::string, char> tokens;
+    void* p = &tokens[part];
+    part_names[p] = std::string("label:") + part;
+    return p;
+}
 int op1f_page_stand_in(const Op1fCard*, unsigned, void*) { ++stand_ins; return stand_answer; }
+}
+// version 12: TE's line (0x11a0a29c), as the pack calls it for the fade's line: the calls kept
+struct LineCall { int32_t x1, y1, x2, y2, half; uint32_t colour; };
+static std::vector<LineCall> lines_drawn;
+void host_line(const int32_t* p1, const int32_t* p2, int32_t half, uint32_t colour) { lines_drawn.push_back({ p1[0], p1[1], p2[0], p2[1], half, colour }); }
+extern "C" {
 int op1f_option(const Op1fCard*, unsigned option) { return option == 0 ? option_kits : OP1F_BAD_NAME; }
 int op1f_page_hold(const Op1fCard*, unsigned redraw) { ++holds_asked; if (redraw) ++holds_redraw; return 1; }
 void op1f_paint_box(void* cv, int x, int y, int w, int h, unsigned colour) {
@@ -201,6 +223,7 @@ int op1f_sample_changed(const Op1fCard*, unsigned ask, unsigned place) { ++keeps
 
 // ---------------------------------------------------------------- driving it
 static uint32_t ms = 1000, frame_no = 0;
+extern "C" unsigned op1f_ms() { return ms; }
 static unsigned held_next = 0, shift_now = 0;
 
 static unsigned disk_now = 0;
@@ -267,7 +290,7 @@ static void ppm(const char* dir, const char* name) {
 }
 static const uint16_t UNPAINTED = 0xf81f;               // a colour the page never paints: what the picture shows
 static void clear_canvas() { for (auto& r : canvas_px) for (auto& p : r) p = UNPAINTED; }
-// The page's state with the canvas: the groups shown, the texts, the moves.
+// The page's state with the canvas, for the mockups (tests/../scripts/mockups.py): the groups shown, the texts, the moves.
 static void state(const char* dir, const char* name) {
     if (!dir) return;
     std::string p = std::string(dir) + "/" + name + ".json";
@@ -570,6 +593,42 @@ static void switch_after_drop_checks() {
     dropped_frames[5] = 0; done_ticket[5] = 0;
     drumchop_shown(13, OP1F_SHOWN_UP); ms += 400; frames(80);
     CHECK(st.state == S_READY && st.slot == 5, "drum 6's page analysed (state %u)", st.state);
+    // version 11 (the owner, 2026-12-02: drum sounds switched, "the display of the waveform glitches around a bit until
+    // it loads"): TE's page shows another drum sound's wave whole at the first frame; drumchop 10 and 11's first build
+    // left the panels empty for the 0.3 s the sample settles, then drew it (10: as the analysis went on)
+    for (uint32_t k = 0; k < KEYS; ++k) {
+        set_rec(5, k, R_START, q31_of_frame(k * 12500, 1)); set_rec(5, k, R_END, q31_of_frame(k * 12500 + 12499, 1));
+        set_rec(5, k, R_GAIN, 0x20000000u); set_rec(5, k, R_PAN, 0x40000000u);
+    }
+    drumchop_shown(12, OP1F_SHOWN_UP); ms += 400; frames(80);
+    {
+        const uint16_t W = OP1F_COLOUR(0x1e, 0x25, 0x2b);
+        drumchop_shown(13, OP1F_SHOWN_UP); ms += 16; frames(1); clear_canvas(); frame(0);
+        const int first = count_colour(W, 3, 40, 478, 125) + count_colour(W, 3, 130, 478, 215);
+        const int bad = te_wave_check(5, st.key, 0);
+        ms += 16; frames(1); clear_canvas(); frame(0);
+        const int bad2 = te_wave_check(5, st.key, 0);
+        CHECK(first > 500 && bad == 0 && bad2 == 0, "version 11: another drum sound's wave whole at its first frames, as TE's page (%d pixels, %d and %d columns differ)", first, bad, bad2);
+        ms += 400; frames(80);
+    }
+    // version 11: a sample written over several frames (a kit loading, a drop rendering) on the sound shown: the page
+    // keeps its picture until the memory is steady, then shows the new wave whole (the soak: a wave made again at
+    // every frame of it cost up to 67 ms a frame)
+    {
+        drumchop_shown(13, OP1F_SHOWN_UP); ms += 400; frames(80);
+        clear_canvas(); frame(0);
+        static uint16_t before[224][480]; std::memcpy(before, canvas_px, sizeof before);
+        int kept = 0;
+        for (int i = 0; i < 4; ++i) {                  // the memory rewritten at every frame
+            make_sample(5, 290000u + 2000u * (uint32_t)i, 70 + i, std::vector<uint32_t>{ 3000u + 9000u * i, 150000 });   // its length grows as it is written
+            ms += 16; clear_canvas(); frame(0);         // one frame a write, as a load writes on
+            kept += std::memcmp(before, canvas_px, sizeof before) == 0;
+        }
+        ms += 400; frames(2); clear_canvas(); frame(0);   // settled: the new wave
+        const int bad = te_wave_check(5, st.key, 0);
+        CHECK(kept == 4 && bad == 0, "version 11: a sample being written keeps the picture (%d of 4 frames), then the new wave whole (%d columns differ)", kept, bad);
+        ms += 400; frames(80);
+    }
     // back on drum 5: the drop is still the sample; its end the drop's frames, never the old kit's length
     const int logs0 = log_lines;
     drumchop_shown(12, OP1F_SHOWN_UP); ms += 400; frames(80);
@@ -644,6 +703,31 @@ static void stale_keep_checks() {
     input(OP1F_DOWN, 41); input(OP1F_UP, 41); press(6); frames(3);
     CHECK(keeps == k2, "a kit picked in the list over the page: the keep owed not made (%d)", keeps - k2);
     if (st.chop) { press(57); frames(2); }
+    ms += 2000; frames(80);
+    // version 10 (its soak's dc10-soak-s2, 558.7 s): a chop, its keep made (nothing owed), then the same kit picked again
+    // in the list: the 24 keys and their modes rewritten as the kit has them. The modes drumchop set are forgotten, so a
+    // later keep or chop does not count the kit's modes as drumchop's.
+    for (int way = 0; way < 2; ++way) {
+        if (st.chop) { press(57); frames(2); }
+        make_sample(4, 300000, 99, hits); obj_words[4] = 2 * 300000 + 8;
+        ms += 400; frames(80);
+        press(57); frames(2); turn(0, 1); frames(30); press(57); frames(2);   // a chop, kept on leaving the view
+        input(OP1F_DOWN, 41); input(OP1F_UP, 41); frames(3);                    // a key event with the page up: the keep
+        CHECK(keep_pending == 0, "the chop kept (%u owed)", (unsigned)keep_pending);
+        uint32_t ours0 = 0;
+        for (uint32_t k = 0; k < KEYS; ++k) ours0 += pm_state[k] == PM_OURS;
+        CHECK(ours0 > 0, "the chop's modes are drumchop's (%u)", ours0);
+        if (way == 0) { drumchop_shown(12, 0); frames(3); }                    // the page away
+        else { screen_now = 45; frames(3); }                                    // the list over the page
+        for (uint32_t k = 0; k < KEYS; ++k) { set_rec(4, k, R_START, q31_of_frame(k * 12500, 1)); set_rec(4, k, R_END, q31_of_frame(k * 12500 + 12499, 1)); set_rec(4, k, R_MODE, 0x30000000u); }
+        ms += 400; frames(20);
+        if (way == 0) drumchop_shown(12, OP1F_SHOWN_UP); else screen_now = 10;
+        frames(5);
+        uint32_t ours = 0;
+        for (uint32_t k = 0; k < KEYS; ++k) ours += pm_state[k] == PM_OURS;
+        CHECK(ours == 0, "the same kit picked again after a keep (%s): no key counted as set by drumchop (%u)", way ? "the list over the page" : "the page away", ours);
+        input(OP1F_DOWN, 41); input(OP1F_UP, 41); frames(3);
+    }
     ms += 2000; frames(80);
 }
 
@@ -746,59 +830,134 @@ static u32 nearest_zero_v8(const Smp& w, u32 f) {
     return f;
 }
 
-static void build_columns_v8(const Smp& w, u32 upto) {
-    const s16* d = w.d;
-    for (u32 c = 0; c < (u32)PW; ++c) {
-        u32 f0, f1;
-        column_range(view, c, f0, f1);
-        for (u32 ch = 0; ch < 2u; ++ch) {
-            s32 lo = 0, hi = 0;
-            if (f0 >= w.frames) { lo = hi = 0; }
-            else if (f1 - f0 >= (u32)PEAK && (f1 <= upto || f1 - f0 > (u32)EARLY_READ)) {
-                if (f1 <= upto) peaks_range(*an, ch, f0, f1, lo, hi);
-                else lo = hi = 0;                        // not analysed yet: flat until it is
-            } else {
-                lo = 32767; hi = -32768;
-                const u32 e = f1 < w.frames ? f1 : w.frames;
-                for (u32 f = f0; f < e; ++f) {
-                    const s32 x = w.stereo ? d[2u * f + ch] : d[f];
-                    if (x < lo) lo = x;
-                    if (x > hi) hi = x;
+
+// ---- version 11: TE's key wave, written again from the reading of TE's page (OS 1.7.3+0) with the computer's own
+// single-precision floats, a step a statement (no fused operations), against the canvas drumchop paints. Nothing of
+// drumchop's code is used, so the check runs on version 10's source too (where it fails: tests/v10_check.sh).
+static float ref_f(float x) { volatile float v = x; return v; }
+static float ref_norm(uint32_t w) { const float hi = ref_f(32767.f / 32768.f); return ref_f(ref_f((float)(int32_t)w) / 2147483648.f) / hi; }
+static int32_t ref_block(const int16_t* d, uint32_t stereo, int32_t h) {     // TE's overview, halfword h
+    if (h < 0 || h >= 27563) return 0;
+    const uint32_t cap = stereo ? 882000u : 529200u, ch = stereo ? (uint32_t)h & 1u : 0u, b = stereo ? (uint32_t)h >> 1 : (uint32_t)h;
+    int32_t best = 0;
+    for (uint32_t f = b * 64u; f < b * 64u + 64u && f < cap; ++f) {
+        const int32_t x = stereo ? d[2u * f + ch] : d[f];
+        if (std::min(std::abs(x), 32767) > std::min(std::abs(best), 32767)) best = x;
+    }
+    return best;
+}
+// rows (from the panel's top, both inclusive) of the KEY view's or a zoom's columns
+static bool ref_ab_set = false;                          // version 12: the view given (a frame of TE's ease), not worked out
+static float ref_a = 0.f, ref_b = 0.f;
+static void ref_view(uint32_t stereo, const uint32_t* rec, uint32_t zoom, float& a, float& b) {
+    const float capf = (float)(stereo ? 882000u : 529200u);
+    if (zoom) {   // version 12: TE holds the point inside [half, 1 - half]
+        const float x = ref_f((float)(int32_t)rec[zoom == 1u ? R_START : R_END]) / 2147483648.f, half = ref_f(237.f / capf);
+        const float top = ref_f(1.f - half), c1 = half < x ? x : half, c = c1 < top ? c1 : top;
+        a = ref_f(c - half); b = ref_f(half + c);
+    } else {
+        const float s = ref_norm(rec[R_START]), e0 = ref_norm(rec[R_END]), e = s < e0 ? e0 : s;
+        const float m = ref_f(ref_f(e - s) * ref_f(0.1f));
+        a = ref_f(s - m); if (a < 0.f) a = 0.f;
+        b = ref_f(e + m); if (!(b < 1.f)) b = 1.f;
+    }
+}
+// version 12: a frame of TE's ease into a zoom (its page's draw): k = max(t - 0.5, 0) + 0.6 (1 at most), the view between
+// the one kept and the zoom's, then t on by the frame's ms / 1024 x 2
+static void ref_ease(float& ka, float& kb, float ta, float tb, float& t, uint32_t dt) {
+    const float d = ref_f(t - 0.5f), u = d < 0.f ? 0.f : d;
+    float k = ref_f(u + 0.6f);
+    if (!(k < 1.f)) k = 1.f;
+    const float r = ref_f(1.f - k);
+    const float a = ref_f(ref_f(r * ka) + ref_f(k * ta)), b = ref_f(ref_f(kb * r) + ref_f(tb * k));
+    t = ref_f(ref_f(ref_f((float)dt / 1024.f) * 2.f) + t);
+    ka = a; kb = b;
+}
+static void ref_rows(const int16_t* d, uint32_t stereo, const uint32_t* rec, uint32_t zoom, int top[2][474], int bot[2][474], int rx[2]) {
+    const uint32_t cap = stereo ? 882000u : 529200u;
+    const float capf = (float)cap;
+    float a, b;
+    if (ref_ab_set) { a = ref_a; b = ref_b; }
+    else if (zoom) ref_view(stereo, rec, zoom, a, b);
+    else {
+        const float s = ref_norm(rec[R_START]), e0 = ref_norm(rec[R_END]), e = s < e0 ? e0 : s;
+        const float m = ref_f(ref_f(e - s) * ref_f(0.1f));
+        a = ref_f(s - m); if (a < 0.f) a = 0.f;
+        b = ref_f(e + m); if (!(b < 1.f)) b = 1.f;
+    }
+    {   // the rulers: TE moves each by its share of the view, cut to 1024ths, of 474.5 px (the line at 2.5)
+        const float s = ref_norm(rec[R_START]), e0 = ref_norm(rec[R_END]), e = s < e0 ? e0 : s;
+        const float pts[2] = { s, e };
+        for (int r = 0; r < 2; ++r) {
+            const int32_t k = (int32_t)ref_f(ref_f(ref_f(pts[r] - a) / ref_f(b - a)) * 1024.f);
+            rx[r] = k < -4096 || k > 4096 ? -100 : (int)(((k * 485888) >> 10) + 2560) >> 10;
+        }
+    }
+    const int32_t sf = (int32_t)ref_f(a * capf), ef = (int32_t)ref_f(b * capf);
+    const float step = ref_f((float)(ef - sf) / 474.f), sff = (float)sf;
+    const float g = ref_norm(rec[R_GAIN]);
+    const int32_t k = (int32_t)ref_f(ref_f(g * g) * 16384.f);
+    const int32_t per = stereo ? 2 : 1, half = stereo ? 43520 : 89600, mid = stereo ? 42 : 87, most = stereo ? 85 : 175;
+    for (uint32_t ch = 0; ch < (stereo ? 2u : 1u); ++ch) {
+        int32_t sm = 0;
+        for (uint32_t i = 0; i < 474u; ++i) {
+            const float x = ref_f(ref_f((float)i * step) + sff);
+            int32_t v;
+            if (step > 64.f) v = ref_block(d, stereo, per * (int32_t)ref_f(x / 64.f) + (stereo ? (int32_t)ch : 0)) >> 5;
+            else {
+                const int32_t f = (int32_t)x, cnt = std::max(1, (int32_t)step);
+                int32_t best = 0;
+                for (int32_t j = 0; j < cnt; ++j) {
+                    const int32_t at = f + j;
+                    const int32_t y = at < 0 || (uint32_t)at >= cap ? 0 : stereo ? d[2 * at + ch] : d[at];
+                    if (std::min(std::abs(y), 32767) > std::min(std::abs(best), 32767)) best = y;
                 }
+                v = best >> 5;
             }
-            s32 top, bot;
-            if (view.zoom) {                              // a frame a column: filled from the middle to the sample
-                const s32 v = (lo + hi) >> 1;
-                const s32 y = 42 - ((v * HALF) >> 15);
-                top = v >= 0 ? y : 42; bot = v >= 0 ? 42 : y;
-            } else {                                      // the drum sampler's bars: the column's greatest swing, both ways
-                const s32 amp = ((hi > -lo ? hi : -lo) * HALF) >> 15;
-                top = 42 - amp; bot = 42 + amp;
-            }
-            top = clampi(top, 0, 84); bot = clampi(bot, 0, 84);
-            if (bot < top) bot = top;
-            col_top[ch][c] = (u8)top; col_bot[ch][c] = (u8)(bot + 1);
+            v = std::max(-1024, std::min(1024, (v * k) >> 10));
+            int32_t t, u;
+            if (zoom) { const int32_t am = (v * half >> 10) >> 10; t = am > 0 ? mid - am : mid; u = am > 0 ? mid : mid - am; }
+            else { sm = ((std::abs(v) * 716) >> 10) + ((sm * 308) >> 10); const int32_t am = (sm * half >> 10) >> 10; t = mid - am; u = mid + am; }
+            top[ch][i] = std::max(0, std::min(most, t)); bot[ch][i] = std::max(0, std::min(most, u));
         }
     }
-    // the overview: the slot's whole capacity over 264 columns (as TE's strip: a sample shorter than 20 s ends before
-    // the strip does), each column's mean level x 10 px (fitted to stock's strips of two kits: within 1.4 px)
-    const u32 cap = cap_of(w.stereo);
-    for (u32 c = 0; c < (u32)OVW; ++c) {
-        const u32 f0 = udiv(c * (cap >> 4), (u32)OVW) << 4, f1 = udiv((c + 1u) * (cap >> 4), (u32)OVW) << 4;
-        u32 h0 = f0 / (u32)HOP, h1 = f1 / (u32)HOP;
-        if (h1 <= h0) h1 = h0 + 1u;
-        if (h1 > an->hops) h1 = an->hops;
-        if (h1 > upto / (u32)HOP) h1 = upto / (u32)HOP;   // the hops analysed so far
-        s32 amp = 0;
-        if (h0 < h1) {
-            u32 sum = 0;
-            for (u32 h = h0; h < h1; ++h) sum += an->en[h];
-            const u32 mean = udiv(sum, (h1 - h0) * 16u);          // the hops keep sum |mix| >> 4 a 64 frames
-            amp = (s32)((mean * (u32)OVH) >> 15);
+}
+// The painted wave against TE's: every column from x 19 to 470 away from the rulers, the rows of the wave's colour (or
+// the dim flat row's) in each panel exactly the reference's. Answers the columns that differ.
+static int te_wave_check(uint32_t slot, uint32_t key, uint32_t zoom) {
+    uint32_t rec[8];
+    for (uint32_t i = 0; i < 8u; ++i) rec[i] = table_mem[(slot * SLOT_REC_SIZE + key * KEY_REC_SIZE) / 4u + i];
+    static int top[2][474], bot[2][474];
+    const uint32_t stereo = obj_stereo[slot];
+    int rx[2];
+    ref_rows(sample[slot].data(), stereo, rec, zoom, top, bot, rx);
+    // the rulers' columns, as TE places them (the share of the view in 1024ths of 474.5 px)
+    int bad = 0;
+    for (uint32_t ch = 0; ch < (stereo ? 2u : 1u); ++ch) {
+        const int ptop = ch ? 130 : 40, pbot = stereo ? (ch ? 215 : 125) : 215;
+        for (int x = 19; x <= 470; ++x) {
+            const int i = x - 3;
+            int first = -1, last = -1, n = 0, blank = 0;
+            for (int y = ptop; y <= pbot; ++y) {
+                const uint16_t c = canvas_px[y][x];
+                if (c == 0x1925u || c == 0x4249u) { if (first < 0) first = y - ptop; last = y - ptop; ++n; }
+                if (c == UNPAINTED) ++blank;
+            }
+            (void)blank;
+            if (std::abs(x - rx[0]) <= 2 || std::abs(x - rx[1]) <= 2) continue;   // a ruler's columns: the picture's ruler over them
+            // version 12: a ruler's head lies over the panel's first row (and the right panel's last) within 11 px of it
+            if ((std::abs(x - rx[0]) <= 11 || std::abs(x - rx[1]) <= 11) && n > 0) {
+                const int last_row = pbot - ptop;
+                if (top[ch][i] == 0 && first == 1) { first = 0; ++n; }
+                if (bot[ch][i] == last_row && last == last_row - 1 && (ch || !stereo)) { last = last_row; ++n; }
+            }
+            if (first != top[ch][i] || last != bot[ch][i] || n != last - first + 1) {
+                if (bad < 6) std::printf("   te_wave_check: x %d panel %u rows %d..%d (%d), TE's %d..%d\n", x, ch, first, last, n, top[ch][i], bot[ch][i]);
+                ++bad;
+            }
         }
-        if (amp > OVH) amp = OVH;
-        ov_top[c] = (u8)(OVY - amp); ov_bot[c] = (u8)(OVY + amp + 1);
     }
+    return bad;
 }
 
 static void branch_free_checks() {
@@ -823,18 +982,6 @@ static void branch_free_checks() {
             CHECK(nearest_zero(w, f) == nearest_zero_v8(w, f), "nearest_zero at %u (stereo %u)", f, stereo);
             CHECK(refine_onset(w.d, stereo, frames, f) == refine_onset_v8(w.d, stereo, frames, f), "refine_onset at %u (stereo %u)", f, stereo);
         }
-        for (int t = 0; t < 6; ++t) {                      // views short and long, zoomed and not, part analysed
-            view = View{};
-            view.v0 = rnd() % frames; view.v1 = view.v0 + 1u + rnd() % (t < 3 ? 2000u : 200000u);
-            view.zoom = rnd() & 1u;
-            const uint32_t upto = rnd() % (frames + 1u);
-            build_columns(w, upto);
-            uint8_t a_top[2][PW], a_bot[2][PW];
-            std::memcpy(a_top, col_top, sizeof a_top); std::memcpy(a_bot, col_bot, sizeof a_bot);
-            build_columns_v8(w, upto);
-            CHECK(std::memcmp(a_top, col_top, sizeof a_top) == 0 && std::memcmp(a_bot, col_bot, sizeof a_bot) == 0,
-                  "the columns of [%u, %u) differ from version 8's (stereo %u, zoom %u)", view.v0, view.v1, stereo, view.zoom);
-        }
     }
 }
 
@@ -855,8 +1002,17 @@ int main(int argc, char** argv) {
     for (uint32_t k = 0; k < KEYS; ++k) for (uint32_t w = 0; w < REC_WORDS; ++w) original[k][w] = rec(4, k, w);
 
     // ---- the page comes up; the sample is analysed over frames
+    // version 15 (the owner's unit: the page's first moments at every start, parts over each other): the picture is set
+    // into the KEY view's parts when it is made, before the page first shows, and the page's first frame paints its panels
+    frame();
+    CHECK(shown_parts.count("hc") && shown_parts["hc"] == 0 && shown_parts.count("hs") && shown_parts["hs"] == 0 && shown_parts.count("msw") && shown_parts["msw"] == 0,
+          "version 15: the picture made with only the KEY view's parts shown (hc %d, hs %d, msw %d)", (int)shown_parts.count("hc"), (int)shown_parts.count("hs"), (int)shown_parts.count("msw"));
     drumchop_shown(12, OP1F_SHOWN_UP);
-    frames(3);
+    {
+        clear_canvas(); frame(0); int painted = 0; for (auto& r : canvas_px) for (auto& p : r) painted += p != UNPAINTED;
+        CHECK(painted > 10000, "version 15: the page's first frame paints its panels (%d pixels)", painted);
+    }
+    frames(2);
 #ifdef DRUMCHOP_6
     CHECK(stand_ins == 2 && pictures_made == 1, "the picture made once (%d) and stood in once, after the first frame's ask (%d)", pictures_made, stand_ins);
 #else
@@ -903,7 +1059,88 @@ int main(int argc, char** argv) {
     CHECK(press(54) == 0, "the blue click goes on to the unit");
     frames(2);
     CHECK(texts["tp"] == "+5.00", "the fine pitch (%s)", texts["tp"].c_str());
+    CHECK(moves["pi"].size() == 9 && moves["pi"][6] == -16 * 1024 && moves["label:tp"].size() == 9 && moves["label:tp"][6] == -16 * 1024,
+          "version 11: the fine pitch 16 px left, as TE's page moves it");
     press(54); frames(2);
+    CHECK(moves["pi"].size() == 9 && moves["pi"][6] == 0 && moves["label:tp"][6] == 0, "version 11: back in place without the fine pitch");
+    {   // version 13: the blue knob held (key 61, its raw press) sets every key's pitch to the shown key's
+        const uint32_t P = (5u << 25) | 0x0123456u;
+        set_rec(4, 4, R_PITCH, P);
+        for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) set_rec(4, k, R_PITCH, 0);
+        frames(2);
+        const int kp0 = keeps;
+        // a short press: nothing changes, and its click goes on to the unit (TE's fine pitch)
+        CHECK(goes_on(input(OP1F_DOWN, 61)), "version 13: the blue press goes on to the unit (watched)");
+        frames(5); input(OP1F_UP, 61);
+        CHECK(press(54) == 0, "version 13: a short press's click still goes on to the unit (fine pitch)");
+        frames(40);
+        CHECK(rec(4, 0, R_PITCH) == 0 && rec(4, 23, R_PITCH) == 0, "version 13: a short press sets no pitch (%08x)", rec(4, 0, R_PITCH));
+        press(54); frames(2);                             // the fine pitch back off
+        // a turn while pressed: no hold
+        input(OP1F_DOWN, 61); turn(0, 1); frames(40); input(OP1F_UP, 61);
+        CHECK(press(54) == 0 && rec(4, 0, R_PITCH) == 0, "version 13: a press with a turn is no hold (%08x)", rec(4, 0, R_PITCH));
+        frames(2);
+        // held: every key takes P at the threshold, while still held, and the click at the release is taken
+        input(OP1F_DOWN, 61); frames(20);
+        CHECK(rec(4, 0, R_PITCH) == 0, "version 13: not yet at 320 ms (%08x)", rec(4, 0, R_PITCH));
+        frames(14);
+        uint32_t same = 0; for (uint32_t k = 0; k < KEYS; ++k) same += rec(4, k, R_PITCH) == P;
+        CHECK(same == KEYS, "version 13: the hold sets every key's pitch to key 5's (%u of 24)", same);
+        CHECK(texts["ms"] == "pitch to all keys", "version 13: says so (%s)", texts["ms"].c_str());
+        frames(10); input(OP1F_UP, 61);
+        CHECK(press(54) != 0, "version 13: the click after a hold is taken: no fine pitch toggled");
+        frames(4);
+        CHECK(keeps > kp0, "version 13: the kit's file asked to keep the pitches (%d)", keeps - kp0);
+        // a hold the frames did not see (released between frames) is taken at the release
+        for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) set_rec(4, k, R_PITCH, 0);
+        input(OP1F_DOWN, 61); ms += 600; input(OP1F_UP, 61);
+        CHECK(press(54) != 0, "version 13: a hold seen only at the release: its click taken");
+        frames(2);
+        same = 0; for (uint32_t k = 0; k < KEYS; ++k) same += rec(4, k, R_PITCH) == P;
+        CHECK(same == KEYS, "version 13: a hold seen at the release sets every key (%u of 24)", same);
+        // version 14 (the owner's unit, 13-dev): the map trusted from the drum keys, but the knob's press is not in it:
+        // the hold must still fire (13 took the clear bit 29 for an up it never heard, every frame)
+        {
+            input(OP1F_DOWN, 41); frames(2); input(OP1F_UP, 41); frames(2);   // the map seen following a drum key (key 5, shown)
+            for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) set_rec(4, k, R_PITCH, 0);
+            knobs_unmapped = true; blue_in_map = 0;               // a start on a unit whose map never held the knob
+            input(OP1F_DOWN, 61); frames(34);
+            uint32_t n14 = 0; for (uint32_t k = 0; k < KEYS; ++k) n14 += rec(4, k, R_PITCH) == P;
+            CHECK(n14 == KEYS, "version 14: a hold fires when the map has no knob presses (%u of 24)", n14);
+            input(OP1F_UP, 61);
+            CHECK(press(54) != 0, "version 14: its click taken");
+            for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) set_rec(4, k, R_PITCH, 0);
+            input(OP1F_DOWN, 61); ms += 600; input(OP1F_UP, 61); press(54); frames(2);
+            n14 = 0; for (uint32_t k = 0; k < KEYS; ++k) n14 += rec(4, k, R_PITCH) == P;
+            CHECK(n14 == KEYS, "version 14: a hold seen at the release, map without knobs (%u of 24)", n14);
+            knobs_unmapped = false;
+            // version 14: a press held while the page goes away (or the page coming up under a press) sets nothing when
+            // the page is back: no stale hold fires on the first frames (the owner's unit, a fire 35 ms after page up)
+            for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) set_rec(4, k, R_PITCH, 0);
+            input(OP1F_DOWN, 61); frames(5);
+            drumchop_shown(12, 0); frames(40);
+            drumchop_shown(12, OP1F_SHOWN_UP); frames(40);
+            CHECK(rec(4, 0, R_PITCH) == 0, "version 14: no stale hold after the page was away (%08x)", rec(4, 0, R_PITCH));
+            input(OP1F_UP, 61); press(54); frames(2);
+            CHECK(rec(4, 0, R_PITCH) == 0, "version 14: nor at the release after (%08x)", rec(4, 0, R_PITCH));
+            // and two holds in a row still fire, the map without knobs
+            knobs_unmapped = true; blue_in_map = 0;               // again a unit whose map never holds the knob
+            input(OP1F_DOWN, 41); frames(2); input(OP1F_UP, 41); frames(2);   // key 5 shown again after the page's return
+            for (int r = 0; r < 2; ++r) {
+                for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) set_rec(4, k, R_PITCH, 0);
+                input(OP1F_DOWN, 61); frames(34); input(OP1F_UP, 61); press(54); frames(2);
+                CHECK(rec(4, 0, R_PITCH) == P, "version 14: repeated hold %d fires (%08x)", r, rec(4, 0, R_PITCH));
+            }
+            knobs_unmapped = false;
+        }
+        // the next short press works as before
+        input(OP1F_DOWN, 61); input(OP1F_UP, 61);
+        CHECK(press(54) == 0, "version 13: the next short press's click goes on to the unit");
+        press(54);
+        set_rec(4, 4, R_PITCH, 5u << 25);
+        for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) set_rec(4, k, R_PITCH, 0);
+        frames(200);                                      // the message gone
+    }
     clear_canvas(); frame(0); ppm(dir, "key5");
     // the strip at the top spans the slot's capacity (882,000), as TE's does: this 300,000-frame sample ends near x 249,
     // with nothing above the strip's middle line after it
@@ -918,13 +1155,109 @@ int main(int argc, char** argv) {
     set_rec(4, 4, R_GAIN, 0x40000000u); set_rec(4, 4, R_ATTACK, 0x01cc0000u); set_rec(4, 4, R_DIR, 0x60000000u);
     shift_now = 1; frames(2);
     CHECK(shown_parts["hs"] == 1 && shown_parts["hk"] == 0, "the shift header");
-    CHECK(texts["tg"] == "+12" && texts["tf"] == "1", "gain +12 (TE: 40 log10, %s), attack 1 (%s)", texts["tg"].c_str(), texts["tf"].c_str());
+    CHECK(texts["tg"] == "+12", "gain +12 (TE: 40 log10, %s)", texts["tg"].c_str());
+    CHECK(texts["fa"] == "attack 1" && texts["tf"] == "" && aligns["fa"] == OP1F_LEFT,
+          "version 12: the shift header's ATTACK and number one label of TE's fade group, laid out as TE's (%s|%s)", texts["fa"].c_str(), texts["tf"].c_str());
+    set_rec(4, 4, R_DIR, 0x60000001u); frames(2);
+    const std::string fade_release = texts["fa"];
+    set_rec(4, 4, R_DIR, 0x60000002u); frames(2);
+    const std::string fade_both = texts["fa"];
+    set_rec(4, 4, R_DIR, 0x60000000u); frames(2);
+    CHECK(fade_release == "release 1" && fade_both == "att+rel 1" && texts["fa"] == "attack 1",
+          "version 12: the fade mode's word as TE's (shift + grey click): %s, %s, %s", fade_release.c_str(), fade_both.c_str(), texts["fa"].c_str());
+    set_rec(4, 4, R_ATTACK, (uint32_t)((50ull << 31) / 100u) - 1u); frames(2);
+    CHECK(texts["fa"] == "attack 50", "version 12: ATTACK's number in TE's float, 50 where the word is a hair under a half (%s)", texts["fa"].c_str());
+    set_rec(4, 4, R_ATTACK, 0x01cc0000u);
+    set_rec(4, 4, R_GAIN, 0x0f280000u); frames(2);
+    const std::string db_low = texts["tg"];
+    set_rec(4, 4, R_GAIN, 0x43b40000u); frames(2);
+    const std::string db_high = texts["tg"];
+    set_rec(4, 4, R_GAIN, 0u); frames(2);
+    const std::string db_none = texts["tg"];
+    set_rec(4, 4, R_GAIN, 0x40000000u); frames(2);
+    CHECK(db_low == "-12" && db_high == "+13" && db_none == "-inf" && texts["tg"] == "+12",
+          "version 12: the gain in dB as TE's, 20 log10 (16 g^2) cut (%s, %s, %s, %s)", db_low.c_str(), db_high.c_str(), db_none.c_str(), texts["tg"].c_str());
+    CHECK(aligns["tn"] == OP1F_CENTRE, "version 12: the note centred, as TE makes its label (%u)", aligns["tn"]);
     CHECK(shown_parts["dr"] == 1 && shown_parts["df"] == 0, "backwards");
-    // the pan dial's needle at the right end stands about 155 degrees from upright, as on TE's page (stock2)
+    // the pan dial's needle at the right end: version 11 turns it as TE's page does, 5 p - 2.5 radians (143 degrees at
+    // the end), TE's sine table's step 407 (cos -819, sin 615 with the table stood in here), about (177723, 18789)
     set_rec(4, 4, R_PAN, 0x7ffffffeu); frames(2);
-    CHECK(moves["pm"].size() == 9 && moves["pm"][0] < -880 && moves["pm"][1] > 380,
-          "the needle at 155 degrees (cos %d, sin %d of 1024)", moves["pm"].empty() ? 0 : moves["pm"][0], moves["pm"].empty() ? 0 : moves["pm"][1]);
+    CHECK(moves["pm"].size() == 9 && moves["pm"][0] == -819 && moves["pm"][1] == 615 &&
+          moves["pm"][6] == 177723 + ((-177723 * -819 + 18789 * 615) >> 10) && moves["pm"][7] == 18789 + ((-177723 * 615 - 18789 * -819) >> 10),
+          "version 11: the needle as TE turns it (cos %d, sin %d of 1024)", moves["pm"].empty() ? 0 : moves["pm"][0], moves["pm"].empty() ? 0 : moves["pm"][1]);
+    set_rec(4, 4, R_PAN, 0x44000000u); frames(2);   // TE's emulator matrix at one detent right: cos 1011, sin 156, e 5118, f -26837
+    CHECK(moves["pm"].size() == 9 && moves["pm"][6] == 177723 + ((-177723 * moves["pm"][0] + 18789 * moves["pm"][1]) >> 10),
+          "version 11: the needle one detent right");
     set_rec(4, 4, R_PAN, 0x40000000u); frames(2);
+    {   // version 12: TE's fade on its page, the shade and (with shift) the line, against the law read at its draw
+        uint32_t r5[8];
+        set_rec(4, 4, R_ATTACK, 0x40000000u);              // about half the knob: 50
+        for (uint32_t mode = 0; mode < 3u; ++mode) {
+            set_rec(4, 4, R_DIR, 0x60000000u | mode); frames(2);
+            for (uint32_t i = 0; i < 8u; ++i) r5[i] = rec(4, 4, i);
+            float a, b; ref_view(1, r5, 0, a, b);
+            const float s0 = ref_norm(r5[R_START]), e0 = ref_norm(r5[R_END]), e = s0 < e0 ? e0 : s0;
+            const int32_t iv = (int32_t)ref_f(ref_f(ref_f(s0 - a) / ref_f(b - a)) * 1024.f), ov = (int32_t)ref_f(ref_f(ref_f(e - a) / ref_f(b - a)) * 1024.f);
+            const int32_t k = (int32_t)ref_f(ref_norm(r5[R_ATTACK]) * 1024.f), lk = (int32_t)ref_f(ref_norm(r5[R_ATTACK]) * 409.6f);
+            const int64_t L = ((((int64_t)(ov - iv) * k) >> 10) * 409) >> 10;
+            const int64_t a0 = mode != 1u ? iv : 0, a1 = mode != 1u ? iv + L : 0, q0 = mode != 0u ? ov - L : 0, q1 = mode != 0u ? ov : 0;
+            lines_drawn.clear();
+            clear_canvas(); frame(0);
+            if (mode == 0u) ppm(dir, "key5-shift-attack");
+            int wrong = 0, grey = 0;
+            for (int c = 0; c < 474; ++c) {
+                const int x = 3 + c;
+                if (x <= 18 || x >= 471) continue;               // the letters and corners: recomposed, not counted here
+                if (std::abs((x << 10) - (int)view.xin) <= 2560 || std::abs((x << 10) - (int)view.xout) <= 2560) continue;   // the rulers' columns: over the picture
+                int split = -1;
+                auto frac = [&](int64_t x0, int64_t x1) -> int64_t {
+                    if (!(474 * x0 <= (int64_t)c * 1024 && (int64_t)c * 1024 < 474 * x1)) return -1;
+                    return ((((int64_t)c * 1024) / 474 - x0) << 10) / (x1 - x0);
+                };
+                for (int ch = 0; ch < 2; ++ch) {
+                    const int top = ch ? 130 : 40, bot = ch ? 215 : 125;
+                    int64_t f = frac(a0, a1);
+                    if (f >= 0 && f < 1024) split = bot - (int)(((int64_t)(bot - top) * f) >> 10);
+                    else { f = frac(q0, q1); split = f >= 0 && f < 1024 ? top + (int)(((int64_t)(bot - top) * f) >> 10) : top; }
+                    for (int y = top + 1; y <= bot; ++y) {
+                        const uint16_t px = canvas_px[y][x];
+                        if (px == 0x1925u || px == 0x4249u) continue;   // the wave
+                        const bool want = y <= split;
+                        if (px == 0xa534u) ++grey;
+                        const bool w1 = want && px != 0xa534u && px == UNPAINTED;   // grey wanted where the picture's light shows
+                        const bool w2 = !want && px == 0xa534u && (x << 10) > moves["ri"][6] + 2560 + 2048 && (x << 10) < moves["ru"][6] + 2560 - 2048;
+                        if ((w1 || w2) && wrong < 4 && std::getenv("DC_FADE")) std::printf("   fade mode %u x %d y %d split %d px %04x\n", mode, x, y, split, px);
+                        if (w1 || w2) ++wrong;
+                    }
+                }
+            }
+            CHECK(wrong == 0 && grey > 200, "version 12: TE's fade shade, mode %u (%d pixels wrong, %d grey)", mode, wrong, grey);
+            // the line, with shift held: one a range a panel at TE's points
+            const int32_t xi = (int32_t)(((int64_t)iv * 485888) >> 10) + 3072, xo = (int32_t)(((int64_t)ov * 485888) >> 10) + 3072;
+            const int32_t len = (int32_t)(((((int64_t)(ov - iv) * lk) >> 10) * 485888) >> 10);
+            int ok = 0;
+            for (const LineCall& l : lines_drawn) {
+                if (l.half != 1024 || l.colour != 0xff70665bu) continue;
+                for (int ch = 0; ch < 2; ++ch) {
+                    const int32_t t = (ch ? 130 : 40) << 10, bt = (ch ? 215 : 125) << 10;
+                    if (mode != 1u && l.x1 == xi && l.y1 == bt && l.x2 == xi + len && l.y2 == t) ++ok;
+                    if (mode != 0u && l.x1 == xo - len && l.y1 == t && l.x2 == xo && l.y2 == bt) ++ok;
+                }
+            }
+            const int want_lines = mode == 2u ? 4 : 2;
+            CHECK(ok == want_lines && (int)lines_drawn.size() == want_lines,
+                  "version 12: TE's fade line with shift, mode %u: %d of %d at TE's points (%d drawn)", mode, ok, want_lines, (int)lines_drawn.size());
+        }
+        // ATTACK 0: TE still draws the line, upright at the in (over the ruler and half a pixel past it)
+        set_rec(4, 4, R_DIR, 0x60000000u); set_rec(4, 4, R_ATTACK, 0u); frames(2);
+        lines_drawn.clear(); clear_canvas(); frame(0);
+        CHECK(lines_drawn.size() == 2 && lines_drawn[0].x1 == lines_drawn[0].x2 && lines_drawn[1].x1 == lines_drawn[1].x2,
+              "version 12: TE's fade line at ATTACK 0 too, upright (%d drawn)", (int)lines_drawn.size());
+        shift_now = 0; lines_drawn.clear(); frames(2); clear_canvas(); frame(0);
+        CHECK(lines_drawn.empty(), "version 12: no fade line without shift (%d)", (int)lines_drawn.size());
+        shift_now = 1;
+        set_rec(4, 4, R_DIR, 0x60000000u); set_rec(4, 4, R_ATTACK, 0x01cc0000u); frames(2);
+    }
     clear_canvas(); frame(0); ppm(dir, "key5-shift");
     // TE's own readings of two gains (stock3, aeroplane's key 5): 6498 -> -4, 6958 -> -2
     set_rec(4, 4, R_GAIN, 6498u << 16); frames(2);
@@ -934,16 +1267,110 @@ int main(int argc, char** argv) {
     shift_now = 0; frames(2);
     CHECK(shown_parts["q1"] == 1 && shown_parts["p1"] == 0, "the one shot's backwards icon");
     set_rec(4, 4, R_DIR, 0x20000000u); set_rec(4, 4, R_GAIN, 0x20000000u); set_rec(4, 4, R_ATTACK, 0);
+    // ---- version 10 (the owner's report, 2026-12-02: shift + orange louder, the wave the same height): the KEY view's
+    // wave follows the key's gain as TE's page does, by the square of the gain word against 0 dB, cut to the panels
+    {
+        const uint16_t W = OP1F_COLOUR(0x1e, 0x25, 0x2b);
+        auto wave = [&]() { return count_colour(W, 3, 40, 478, 125) + count_colour(W, 3, 130, 478, 215); };
+        auto outside = [&]() { return count_colour(W, 0, 30, 480, 40) + count_colour(W, 0, 125, 480, 130) + count_colour(W, 0, 215, 480, 220); };
+        frames(2); clear_canvas(); frame(0);
+        const int unity = wave();
+        const int unity_bad = te_wave_check(4, 4, 0);
+        decltype(col_top) u_top; decltype(col_bot) u_bot;
+        std::memcpy(u_top, col_top, sizeof u_top); std::memcpy(u_bot, col_bot, sizeof u_bot);
+        set_rec(4, 4, R_GAIN, 0x10000000u); frames(2); clear_canvas(); frame(0);      // the word halved: a quarter
+        const int low = wave(); ppm(dir, "key5-gain-low");
+        const int low_bad = te_wave_check(4, 4, 0);
+        set_rec(4, 4, R_GAIN, 0x40000000u); frames(2); clear_canvas(); frame(0);      // the word doubled: four times
+        const int high = wave(); const int out_high = outside(); ppm(dir, "key5-gain-high");
+        const int high_bad = te_wave_check(4, 4, 0);
+        set_rec(4, 4, R_GAIN, 0x7fff0000u); frames(2); clear_canvas(); frame(0);      // the most TE's knob gives: cut to the panels
+        const int most = wave(); const int out_most = outside(); ppm(dir, "key5-gain-most");
+        const int most_bad = te_wave_check(4, 4, 0);
+        set_rec(4, 4, R_GAIN, 0x20000000u); frames(2); clear_canvas(); frame(0);
+        const int back = wave();
+        CHECK(low * 2 < unity && high > unity * 3 / 2 && most >= high,
+              "the wave follows the gain: low %d, 0 dB %d, high %d, most %d (painted pixels)", low, unity, high, most);
+        CHECK(unity_bad == 0 && low_bad == 0 && high_bad == 0 && most_bad == 0,
+              "version 11: TE's wave, column for column, at 0 dB, a quarter, four times and the most (%d, %d, %d, %d columns differ)",
+              unity_bad, low_bad, high_bad, most_bad);
+        CHECK(out_high == 0 && out_most == 0, "never past the panels (%d, %d pixels outside)", out_high, out_most);
+        CHECK(back == unity && std::memcmp(u_top, col_top, sizeof u_top) == 0 && std::memcmp(u_bot, col_bot, sizeof u_bot) == 0,
+              "back at 0 dB: the very wave of before (%d, %d)", back, unity);
+    }
     // the zoom on the in point: the out ruler hidden, a frame a pixel
     CHECK(press(55) == 0, "the ochre click goes on to the unit");
-    frames(2);
+    {   // version 12: TE's ease into the zoom, frame for frame, from the KEY view it drew last (TE's view at 16 ms a frame)
+        uint32_t r5[8];
+        for (uint32_t i = 0; i < 8u; ++i) r5[i] = rec(4, 4, i);
+        float ka, kb, ta, tb, t = 0.f;
+        ref_view(1, r5, 0, ka, kb);
+        ref_view(1, r5, 1, ta, tb);
+        // version 12: a frame shows the step its picture shows: the step worked out at the frame before (the click's
+        // frame still the KEY view), so the wave and the rulers agree in every frame
+        int bad = 0, moving = 0, ruler_bad = 0;
+        const float s5 = ref_norm(r5[R_START]);
+        for (int n = 0; n < 40; ++n) {
+            const float pa = ka, pb = kb;
+            ref_ease(ka, kb, ta, tb, t, 16u);
+            if (ka != pa) ++moving;
+            const int ri_drawn = moves["ri"].size() == 9 ? moves["ri"][6] : -1;   // the move the picture draws this frame
+            clear_canvas(); frame(0);
+            if (n == 2) ppm(dir, "key5-zoom-in-easing");
+            if (n == 0) continue;
+            {   // the in ruler the picture draws in this frame is the painted step's
+                const int32_t k = (int32_t)ref_f(ref_f(ref_f(s5 - pa) / ref_f(pb - pa)) * 1024.f);
+                if (ri_drawn != (int)((k * 485888) >> 10)) ++ruler_bad;
+            }
+            ref_ab_set = true; ref_a = pa; ref_b = pb;
+            const int b = te_wave_check(4, 4, 1);
+            ref_ab_set = false;
+            if (b) { if (bad < 3) std::printf("   ease frame %d: %d columns differ\n", n, b); ++bad; }
+        }
+        CHECK(bad == 0 && moving >= 8, "version 12: the in zoom eases in as TE's page, frame for frame (%d of 40 frames differ, %d moved)", bad, moving);
+        CHECK(ruler_bad == 0, "version 12: each frame's rulers are its painted wave's (set into the picture a frame before: %d frames apart)", ruler_bad);
+    }
     CHECK(shown_parts["ru"] == 0 && shown_parts["ri"] == 1, "in zoom: the out ruler hidden");
-    CHECK(moves["ri"].size() == 9 && std::abs(moves["ri"][6] / 1024 - 244) <= 1, "in zoom: the in ruler at x 246.5 (%d)", moves["ri"][6] / 1024);
+    {   // the page held while nothing changes: no whole frame asked (in a zoom that has landed, and in the KEY view)
+        const int r0 = holds_redraw;
+        for (int n = 0; n < 30; ++n) frame(1);
+        const int zoom_redraws = holds_redraw - r0;
+        press(55); frames(4);
+        const int r1 = holds_redraw;
+        for (int n = 0; n < 30; ++n) frame(1);
+        const int key_redraws = holds_redraw - r1;
+        press(55); frames(40);
+        CHECK(zoom_redraws == 0 && key_redraws == 0, "an idle page asks no whole frame (zoom %d, KEY view %d of 30)", zoom_redraws, key_redraws);
+    }
+    CHECK(moves["ri"].size() == 9 && std::abs(moves["ri"][6] / 1024 - 238) <= 1, "in zoom: the in ruler moved by 238 as TE's (the point 1.5 frames right of the view's middle: %d)", moves["ri"][6] / 1024);
+    clear_canvas(); frame(0);
+    CHECK(te_wave_check(4, 4, 1) == 0, "version 11: the in zoom's wave is TE's, column for column");
     clear_canvas(); frame(0); ppm(dir, "key5-zoom-in");
     press(56); frames(2);
     CHECK(shown_parts["ri"] == 0 && shown_parts["ru"] == 1, "out zoom");
+    clear_canvas(); frame(0);
+    CHECK(te_wave_check(4, 4, 2) == 0, "version 11: the out zoom's wave is TE's, column for column");
     press(56); frames(2);
     CHECK(shown_parts["ri"] == 1 && shown_parts["ru"] == 1, "out of the zoom");
+    {   // version 12: a zoom on a key at the sample's start: TE holds its view inside the sample (the first 474 frames)
+        const uint32_t s0 = rec(4, 0, R_START), e0 = rec(4, 0, R_END);
+        set_rec(4, 0, R_START, 0u); set_rec(4, 0, R_END, q31_of_frame(20000u, 1));
+        input(OP1F_DOWN, 39); input(OP1F_UP, 39); frames(2);
+        press(55); frames(40);
+        clear_canvas(); frame(0); ppm(dir, "key1-zoom-in-start");
+        const int start_bad = te_wave_check(4, 0, 1);
+        press(55); frames(2);
+        // a key shorter than the zoom's 474 frames: both its rulers inside the view, both shown (TE shows a ruler while
+        // its point lies in the view)
+        set_rec(4, 0, R_START, q31_of_frame(100000u, 1)); set_rec(4, 0, R_END, q31_of_frame(100100u, 1)); frames(2);
+        press(55); frames(40);
+        const int both = shown_parts["ri"] == 1 && shown_parts["ru"] == 1;
+        press(55); frames(2);
+        set_rec(4, 0, R_START, s0); set_rec(4, 0, R_END, e0);
+        input(OP1F_DOWN, 41); input(OP1F_UP, 41); frames(2);
+        CHECK(start_bad == 0, "version 12: a zoom on a key at the sample's start stays inside the sample, as TE's (%d columns differ)", start_bad);
+        CHECK(both, "version 12: both rulers in a zoom on a key shorter than the view, as TE's");
+    }
 
     // ---- the unit's own words (its page's key and click), trusted once they agree with what the page saw
     {
@@ -963,7 +1390,7 @@ int main(int argc, char** argv) {
     // ---- what stays the unit's in the KEY view
     CHECK(press(55, 1) == 0, "shift and the ochre click (stereo or A/B) go on to the unit");
     CHECK(press(54, 1) == 0 && press(56, 1) == 0, "shift and the blue or grey click go on to the unit");
-    CHECK(input(OP1F_DOWN, 61) == 0, "a knob held goes on to the unit");
+    CHECK(goes_on(input(OP1F_DOWN, 61)), "a knob held goes on to the unit (version 13: watched, OP1F_SEEN)");
     input(OP1F_UP, 61);
     CHECK(press(6) == 0 && press(7) == 0 && press(8) == 0 && press(9) == 0, "T1..T4 go on");
     CHECK(press(3) == 0 && press(12) == 0, "the drum key and split go on");
@@ -985,6 +1412,61 @@ int main(int argc, char** argv) {
         // put key 5 back as it was for what follows
         set_rec(4, 4, R_START, original[4][R_START]); set_rec(4, 4, R_END, original[4][R_END]);
         ms += 2000; frames(2);
+    }
+
+    // ---- version 15: shift and the orange held: every key of the kit onto zero crossings; the DRUM key leaves CHOP
+    {
+        auto at_zero = [&](uint32_t k) {
+            const uint32_t f = start_frame(k);
+            const int32_t a = sample[4][2 * f] + sample[4][2 * f + 1], b = f ? sample[4][2 * (f - 1)] + sample[4][2 * (f - 1) + 1] : 0;
+            return a == 0 || (a < 0) != (b < 0);
+        };
+        auto spoil = [&]() {
+            set_rec(4, 4, R_START, q31_of_frame(hits[2] + 1003, 1)); set_rec(4, 4, R_END, q31_of_frame(hits[2] + 5011, 1));
+            set_rec(4, 9, R_START, q31_of_frame(hits[3] + 777, 1)); set_rec(4, 9, R_END, q31_of_frame(hits[3] + 4099, 1));
+        };
+        auto restore = [&]() { for (uint32_t k = 0; k < KEYS; ++k) { set_rec(4, k, R_START, original[k][R_START]); set_rec(4, k, R_END, original[k][R_END]); } };
+        spoil(); frames(2);
+        CHECK(!at_zero(4) && !at_zero(9), "version 15: keys 5 and 10 start in sound");
+        CHECK(goes_on(input(OP1F_DOWN_SHIFT, 64, 0, 1)), "version 15: shift + the orange press goes on to the unit (watched)");
+        frames(20);
+        CHECK(!at_zero(9), "version 15: not yet at 320 ms");
+        frames(14);
+        CHECK(at_zero(4) && at_zero(9), "version 15: the hold snaps every key (key 5 %d, key 10 %d)", at_zero(4), at_zero(9));
+        CHECK(texts["ms"] == "snapped all keys", "version 15: says so (%s)", texts["ms"].c_str());
+        input(OP1F_UP, 64);
+        CHECK(press(57, 1) == 1 && !st.chop, "version 15: the click after the hold taken, no CHOP view");
+        frames(2);
+        restore(); ms += 2000; frames(2);
+        // seen only at the release; shift let go first: the click (unshifted) still taken, no CHOP view
+        spoil(); frames(2);
+        input(OP1F_DOWN_SHIFT, 64, 0, 1); ms += 600; input(OP1F_UP, 64);
+        CHECK(press(57) == 1, "version 15: an unshifted click after a hold taken");
+        frames(2);
+        CHECK(!st.chop && at_zero(4) && at_zero(9), "version 15: a hold seen at the release snaps every key, no CHOP view (chop %u)", st.chop);
+        restore(); ms += 2000; frames(2);
+        // a short shift + orange: only the shown key, as before
+        spoil(); frames(2);
+        input(OP1F_DOWN_SHIFT, 64, 0, 1); frames(5); input(OP1F_UP, 64);
+        CHECK(press(57, 1) == 1, "version 15: a short shift + orange click is ours");
+        frames(2);
+        CHECK(at_zero(4) && !at_zero(9) && texts["ms"] == "snapped", "version 15: a short press snaps the shown key only (%s)", texts["ms"].c_str());
+        // a turn while held: no snap-all
+        restore(); spoil(); ms += 2000; frames(2);
+        input(OP1F_DOWN_SHIFT, 64, 0, 1); turn(3, 1); frames(40); input(OP1F_UP, 64);
+        CHECK(!at_zero(9), "version 15: a press with a turn is no hold");
+        restore(); ms += 2000; frames(2);
+        // the DRUM key in the CHOP view: back to the KEY view, nothing changed, the unit not told
+        CHECK(press(57) == 1, "version 15: the CHOP view"); frames(2);
+        CHECK(st.chop, "version 15: in the CHOP view");
+        CHECK(input(OP1F_DOWN, 3) == 1, "version 15: DRUM taken in the CHOP view");
+        frames(2);
+        CHECK(input(OP1F_UP, 3) == 1, "version 15: its up taken too");
+        CHECK(!st.chop && shown_parts["hc"] == 0, "version 15: DRUM closes the CHOP view (chop %u)", st.chop);
+        uint32_t same = 0; for (uint32_t k = 0; k < KEYS; ++k) same += rec(4, k, R_START) == original[k][R_START];
+        CHECK(same == KEYS, "version 15: the cancel changes nothing (%u of 24)", same);
+        CHECK(press(3) == 0, "version 15: DRUM in the KEY view goes on to the unit");
+        frames(2); ms += 2000; frames(2);
     }
 
     // ---- the CHOP view

@@ -9,7 +9,7 @@ drumchop is a pack for [open-field](https://github.com/LaP0573/open-field), on a
 | ![the KEY view: TE's drum sampler page, key F2 between its in and out rulers, TE's level bars left of the strip](shots/drumchop-key-view.png) | ![the CHOP view after a tape cut was dropped: TRANSIENT, SENS 50, ORDER, a seam at every key's start](shots/drumchop-chop-transient.png) |
 | ![the CHOP view, EVEN in 5 parts, the struck key's slice light between its rulers](shots/drumchop-chop-even.png) | ![drumchop's page on the author's unit](shots/drumchop-on-a-unit.png) |
 
-The first three pictures are the unit's screen with drumchop 9 on it, taken in an emulator that runs the unit's own firmware (OS 1.7.3). The fourth is the author's unit, with drumchop 8 (the same page).
+The first three pictures are the unit's screen with drumchop 9 on it, taken in an emulator that runs the unit's own firmware (OS 1.7.3). The fourth is the author's unit, with drumchop 8. Version 15 draws the KEY view as TE's own drum sampler page draws it (see "New since version 9").
 
 ## What it does
 
@@ -39,7 +39,9 @@ The knobs do what they do on the drum sampler's page, because they go on to it:
 | Turn | pitch | in point | out point | play mode |
 | Shift + turn | direction | pan | attack | gain |
 | Click | fine pitch shown | zoom on the in point | zoom on the out point | **the CHOP view** |
+| Hold 0.5 s (no turn) | **this key's pitch onto every key** of the kit (PITCH TO ALL KEYS) | | | |
 | Shift + click | | stereo L+R or stacking A+B | | **snap**: the key's in and out onto the nearest zero crossings |
+| Shift + hold 0.5 s (no turn) | | | | **snap every key** of the kit (SNAPPED ALL KEYS) |
 
 Strike a key to pick it, as always. Everything but the orange knob's clicks is the drum sampler's own.
 
@@ -54,6 +56,7 @@ Click the orange knob. The panels show the whole sample with a black seam at eve
 | Grey | the map: ORDER (slice 1 on the lowest key), SORT (dark to bright, low keys to high), SHUFFLE (a new deal at every turn) | SHUFFLE: deal again |
 | Orange | the play mode for every key: gate at first (the key sounds while it is held), then one shot, group, loop, or KEEP each key's own | **leave the CHOP view, keeping the chop** |
 
+- The DRUM key also leaves the CHOP view, keeping the chop (as the orange click). In the KEY view DRUM goes on to the unit as always.
 - Shift and the orange click: **undo** (every key's points and play mode as they were when you came into the CHOP view) and leave.
 - **TRANSIENT** cuts just before each hit at least as strong as sens asks, the strongest first, at most 24, none closer than 60 ms, on a zero crossing. **EVEN** cuts equal parts. **BEAT** cuts every note at the tape's tempo from the start, so a loop lifted off the tape chops in time.
 - **LAZY**: the lowest key (F) plays the whole sample. Play it and tap other keys while it plays: each tap is a cut, moved back onto the hit it meant (60 ms before the tap to 10 ms after; fingers are late), or onto a zero crossing when there is none. The slices go onto the keys from the second key up. A tap while the lowest key is silent plays its key as usual.
@@ -81,6 +84,20 @@ Hold a key and press lift: that key's settings are copied (its points, pitch, pl
 
 The unit keeps a kit's points with the sound. When the page has written points (a chop, an undo, a paste, a snap), then at your next press of a key under the screen, a knob's click or a mode key, drumchop copies the 24 keys into the sound's record (the unit's own copy, the one its drum page makes after every edit of a key) and asks the unit to keep the drum sound. After a drop the keep waits until the memory past the cut is silent. Leave the CHOP view with the orange click before you switch off.
 
+## New since version 9
+
+- **The KEY view is TE's page.** The wave, the strip, a mono sound's single panel, the rulers, the pan needle, the shift header (ATTACK, RELEASE or ATT+REL with its number), the attack's ramp and the ease into a zoom are drawn as TE's own drum sampler page draws them. The wave follows the key's gain.
+- **Another drum sound's wave shows at once**, and the page's first frame after a start is the finished page.
+- **Pitch to all keys** (the blue knob held 0.5 s) and **snap all keys** (shift + the orange knob held 0.5 s). Neither has an undo.
+- **DRUM closes the CHOP view**, keeping the chop.
+- A kit picked again in the list after a chop forgets the play modes the chop set.
+
+## Risks
+
+- drumchop writes the drum sound's key points, play modes and pitch into the sound, and asks the unit to keep it. **Back up your kits before you start** (disk mode, copy the folder `drum`). Pitch to all keys and snap all keys have no undo: pick the kit again in the list to get its saved points back, or keep a copy.
+- A drop clears the drum sound's memory past the cut (above). That sound's old sample is gone from it.
+- It is a pack for one firmware, OS 1.7.3+0. On any other the loader leaves it out.
+
 ## Install
 
 You need open-field installed on the unit, on OS 1.7.3, with **base 50 or later** (open-field release 0.32 or later). drumchop rides the drum sampler through the base's drum engine; base 50 is the first that gives a sound its kit back as the drum list closes, which drumchop is built for.
@@ -105,15 +122,9 @@ Untick drumchop on the install page, or delete `packs/drumchop.pack` in disk mod
 
 ## What was tested
 
-- **On a unit:** the author's own OP-1 Field, with base 50 (with one fix of the author's), regguard and about 30 other packs. drumchop 8 has run there since 2026-12-01: every pack loaded, no fault or refusal in the log, the page drew and analysed kits, and the author uses it. That is everyday use, not a measured test. **Version 9 has not run on a unit yet.** It plays the same chops as version 8 (below); what changed is how its loops read the sample.
-- **In an emulator** of the unit (the author's [op1emu](https://github.com/atticusmas/op1emu), running the unit's own firmware), with `drumchop.pack` itself and the author's set of packs:
-  - version 8 against version 9 on the same inputs (kits picked in TE's list, every way and map of the CHOP view, drops, copy and paste, other drum sounds, KITS PICKED): every analysis the same, every screenshot the same byte for byte, the drum sounds saved the same byte for byte, and the sound the same note for note;
-  - a soak of 33 minutes on the unit's timing in the author's set (34 files, regguard among them): three 11-minute parts, each starting from the disk the one before left (a restart), random gestures from a fixed seed: kits picked in TE's list while a key is held and the tape plays, keys held over the CHOP view's gestures, drops and pastes while the tape and keys play, visits to an empty drum sound and a full 20 s one, TE's own drop, REC with keys. Every one of 140 analyses was of the kit TE had loaded, all 88 closes of the drum list landed on drumchop's page, every chopped key was at gate, and no exception, assert, refusal or guard showed;
-  - a model of the core's wrong-path loads: version 9's own code makes 8,292 in 10 minutes of drumchop's gestures where version 8 made 33.4 million (none of either reached a device's page);
-  - without regguard, a replay of the moment a soak found stops the unit inside TE's saver, on stock base 49 and 51; with regguard it runs clean.
-- **On a computer:** the checks in `tests/` (about 2 million, under the sanitizers), including version 9's loops held to version 8's bit for bit.
-
-`QA.md` has the details.
+- **On a unit:** drumchop 15 runs on the author's OP-1 Field and plays and sounds right there. This repository's file is that build with three dev log lines taken out.
+- **In an emulator** of the unit ([op1emu](https://github.com/atticusmas/op1emu), running the unit's own firmware): this file and the build on the unit give the same screen, byte for byte, on the hold, snap and DRUM gestures; earlier versions went through soaks and every gesture of the CHOP view (`QA.md`).
+- **On a computer:** `tests/run_tests.sh`: 17,984,650 host checks and 16,768 page checks, 0 failed, under the sanitizers.
 
 ## Known limits
 
@@ -123,9 +134,7 @@ Untick drumchop on the install page, or delete `packs/drumchop.pack` in disk mod
 
 ## Size
 
-About 42.5 KB on the disk (`drumchop.pack`, 42,526 bytes). 39,428 bytes of pack room (body 27,856 + lists 11,572) and 4,708 bytes of zeroed data. 160 KiB of working memory (the sample's peaks and its brightness, for the page and the chop), from the unit's spare memory.
-
-A sample is analysed over several frames (16,384 frames of the sample a frame) when its page first shows: about 0.85 s for a 20 s stereo kit. In version 9 that analysis costs about 44 % fewer cycles than in version 8 (in the Blackfin simulator, 32,768 stereo frames: 0.49 M cycles against 0.88 M).
+About 74 KB on the disk (`drumchop.pack`, 73,898 bytes, SHA-256 `6509b99a68b33857e8fe438eeeaa0663a1367cf9eccc097065215bbeac6d3d0d`). 70,760 bytes of pack room (body 51,492 + lists 19,268). 160 KiB of working memory, from the unit's spare memory.
 
 ## What it reads and writes of the firmware
 

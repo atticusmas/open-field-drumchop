@@ -9,7 +9,7 @@
 .global op1f_art_drumchop
 .type op1f_art_drumchop, STT_OBJECT
 op1f_art_drumchop:
-    .long 0x31545241, 1, 3002, 9
+    .long 0x31545241, 1, 3042, 15
     .ascii "drumchop"
     .fill 8, 1, 0
 .global op1f_art_drumchop_path
@@ -18,5 +18,5 @@ op1f_art_drumchop_path:
     .fill 48, 1, 0
     .ascii "drumchop.svg"
     .fill 12, 1, 0
-    .long 0, 3002, 0xafbf7146    /* drumchop/drumchop.svg.make */
+    .long 0, 3042, 0xf0c70e7f    /* drumchop/drumchop.svg.make */
 .size op1f_art_drumchop, .-op1f_art_drumchop

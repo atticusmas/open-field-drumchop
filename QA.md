@@ -18,4 +18,4 @@ All runs with the author's set of packs (about 30, the base and regguard among t
 
 ## On a unit
 
-drumchop 8 ran on the author's unit from 2026-12-01 (base 50 with one fix, about 30 packs, regguard beside it): every pack loaded, no fault in the log, the page drew and analysed kits. Version 9 has not run on a unit yet.
+drumchop 8 ran on the author's unit from 2026-12-01 (base 50 with one fix, about 30 packs, regguard beside it): every pack loaded, no fault in the log, the page drew and analysed kits. Version 15, this repository's file, runs on the author's unit and plays and sounds right there; it is the build that ran there with three dev log lines taken out.

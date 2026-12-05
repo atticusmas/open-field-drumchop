@@ -15,6 +15,10 @@
 //   render the cut as TE's own drop would, when its turn comes), then chops it with the CHOP view's settings and shows the CHOP view.
 //   A key held and the lift key copies that key's record; a key held and the drop key pastes it.
 //
+// Version 11 (the owner, 2026-12-02: "the same thing as TE's sampler everywhere but our additions"): the KEY view's
+// wave, zooms, strip, rulers, corners, letters, mono panel, fine pitch and pan needle are drawn as TE's own page draws
+// them (dc_core.h, "the drum sampler's key wave"; research/knowledge/os/drum-sampler.md).
+//
 // Version 6 (the owner, 2026-11-28: "the whole point of drumchop is to fully replace drum sampler anyway"): while the
 // option KITS is ALL (the base's settings, PACKS, DRUMCHOP; ALL at first), every drum sound that plays the drum sampler
 // rides drumchop, so T1 is this page for any kit the list, a preset, a restart or a drop puts there, with no pick of
@@ -66,10 +70,11 @@
 using namespace dc;
 
 static const char LOG_FILE[] = "op1f/drumchop.cpp";
-enum { VERSION = 9 };
+enum { VERSION = 15 };
 #define DRUMCHOP_4 1                                     // version marks for the page's host checks, which also run on version 3's source
 #define DRUMCHOP_5 1                                     // and on version 4's (archive/drumchop-4-source-2026-11-28)
 #define DRUMCHOP_6 1                                     // and on version 5's (archive/drumchop-5-source-2026-11-28)
+#define DRUMCHOP_10 1                                    // version 10: the KEY view's wave follows the key's gain
 enum { ASK_ENGINE = 0, ASK_MEMORY = 1, ASK_OPTIONS = 2, SLOTS = 8 };
 // Version 6: the ride asked for every drum sound on the drum sampler (above). The option KITS (the card's only option):
 // 0 ALL, 1 PICKED. The drum's engine type word and the drum's pick, whose entry is the base's (base 43, D1): the id the
@@ -114,6 +119,7 @@ extern "C" const Op1fCard op1f_card_drumchop OP1F_NAMED("op1f_card_drumchop");
 // ---------------------------------------------------------------- the unit's memory
 #ifdef DC_HOST
 u32 host_peek32(u32 a);
+u32 host_canvas_at(void* cv, int x, int y);
 u32 host_peek8(u32 a);
 void host_poke32(u32 a, u32 v);
 void host_pick(u32 id, u32 slot);
@@ -160,7 +166,23 @@ static volatile u32 keep_pending;           // the page wrote points: the unit i
 static volatile int keep_answer;
 static volatile u32 keep_asked;             // count of asks made
 static volatile u32 view_chop;              // the frame's view, read by the input function
+// version 13: the blue knob held (its raw press, key 61) for HOLD_MS without a turn in the KEY view: every key of the
+// kit takes the shown key's pitch (coarse and fine). The click the unit makes at the release (key 54) is then taken,
+// so TE's fine pitch does not toggle; a shorter press passes its click to the unit as before.
+enum { HOLD_MS = 500 };
+static volatile u32 blue_down, blue_ms, blue_turned, blue_fired, blue_eat;
+static volatile u32 pitch_all_asked;
+// version 14: the keyboard's map is trusted for key 61 only once it has been seen holding key 61 during a press (13
+// trusted it from the drum keys alone; on the owner's unit the knob's press was never in it, so every frame took the
+// knob for let go and no hold fired after the first drum key: 13-dev, 2026-12-04)
+static volatile u32 blue_in_map;
 static volatile u32 snap_asked;             // shift and the orange click in the KEY view: the key's points to zero crossings
+// version 15: shift and the orange knob held (its raw press, key 64) for HOLD_MS without a turn in the KEY view: every
+// key of the kit snapped to zero crossings. Key 64 has no bit in the keyboard's 64-bit map (keys 0..63), so its up
+// event alone ends the press. The click the unit makes at the release (key 57) is taken after a hold (no CHOP view).
+static volatile u32 orange_down, orange_ms, orange_turned, orange_fired, orange_eat, snap_all_asked;
+// version 15: the DRUM mode key (3) closes the CHOP view, changing nothing; taken only while the CHOP view is up
+static volatile u32 drum_cancel, drum_taken;
 static volatile u32 mode_turns;             // version 5: turns of the orange knob in the KEY view (no shift): TE's play mode, by hand
 static volatile u32 point_turns;            // version 6: turns of the ochre and grey knobs in the KEY view (no shift): TE's in and out
 
@@ -281,12 +303,19 @@ extern "C" int drumchop_input(const Op1fInput* e) {
     }
     if (!e->mine || !drum_page_up()) return 0;
     if (e->key == (u32)KEY_SHIFT) return 0;           // the unit sees shift as always
+    if (e->key == 3u && e->what != (u32)OP1F_TURN) {   // version 15: DRUM closes the CHOP view; the unit never sees it then
+        if (down && e->what != (u32)OP1F_DOWN_SHIFT && !e->shift && view_chop) { drum_taken = 1; drum_cancel = drum_cancel + 1u; return 1; }
+        if (!down && drum_taken) { drum_taken = 0; return 1; }
+        return 0;
+    }
     // every other event on the page comes on the key thread: the place to ask the unit to keep what was written
     // (not at a turn: the CHOP view writes at every step, and the unit writes the whole sample at each keep; but the
     // first turn after a drop's tail was cleared may, so the cut and its silence reach the sound's file soon)
     if (e->thread == (u32)OP1F_KEY_THREAD && e->what != (u32)OP1F_UP && (e->what != (u32)OP1F_TURN || keep_soon)) ask_keep();
     const int shift = e->what == (u32)OP1F_DOWN_SHIFT || e->shift != 0;
     if (e->what == (u32)OP1F_TURN) {
+        if (e->key == 0u && blue_down) blue_turned = 1;   // a turn while pressed: no hold
+        if (e->key == 3u && orange_down) orange_turned = 1;
         if (e->key == 3u && !view_chop && !shift) mode_turns = mode_turns + 1u;   // TE's orange knob: the key's play mode, by hand
         if ((e->key == 1u || e->key == 2u) && !view_chop && !shift) point_turns = point_turns + 1u;   // TE's in or out point
         if (e->key > 3u || !view_chop) return 0;      // KEY view: the unit's drum sampler edits the key
@@ -299,9 +328,33 @@ extern "C" int drumchop_input(const Op1fInput* e) {
             if (down) { if (shift) clicks_shift[i] = clicks_shift[i] + 1u; else clicks[i] = clicks[i] + 1u; }
             return 1;
         }
+        if (i == 0u && blue_eat) { if (!down) blue_eat = 0; return 1; }   // the click after a hold: not TE's fine pitch
+        if (i == 3u && orange_eat) { if (!down) orange_eat = 0; return 1; }   // the click after a snap-all hold
+        if (i == 3u && down && orange_down) {         // the click before the press's up: the hold judged here
+            orange_down = 0;
+            if (!orange_turned && !orange_fired && op1f_ms() - orange_ms >= (u32)HOLD_MS) { orange_fired = 1; snap_all_asked = snap_all_asked + 1u; }
+            if (orange_fired) { orange_eat = 1; return 1; }
+        }
         if (i == 3u && down && !shift) { clicks[3] = clicks[3] + 1u; return 1; }   // orange: the CHOP view
         if (i == 3u && down && shift) { snap_asked = snap_asked + 1u; return 1; }   // shift + orange: snap the key
         if (down && !shift) clicks[i] = clicks[i] + 1u;   // watched: the unit's own page does its part too
+        return 0;
+    }
+    if (e->key == 61u && !view_chop) {
+        if (down && !shift) { blue_eat = 0; blue_turned = 0; blue_fired = 0; blue_ms = op1f_ms(); blue_down = 1; return OP1F_SEEN; }
+        else if (!down && blue_down) {
+            blue_down = 0;                            // a hold the frame had no time to see is taken at the release
+            if (!blue_turned && !blue_fired && op1f_ms() - blue_ms >= (u32)HOLD_MS) { blue_fired = 1; blue_eat = 1; pitch_all_asked = pitch_all_asked + 1u; }
+        }
+        return 0;
+    }
+    if (e->key == 64u && !view_chop) {
+        if (down && shift) { orange_eat = 0; orange_turned = 0; orange_fired = 0; orange_ms = op1f_ms(); orange_down = 1; return OP1F_SEEN; }
+        if (!down && orange_down) {
+            orange_down = 0;
+            if (!orange_turned && !orange_fired && op1f_ms() - orange_ms >= (u32)HOLD_MS) { orange_fired = 1; orange_eat = 1; snap_all_asked = snap_all_asked + 1u; }
+            else if (orange_fired) orange_eat = 1;
+        }
         return 0;
     }
     if (e->key >= 61u && e->key <= 64u) return view_chop ? 1 : 0;   // a knob pressed: the CHOP view keeps it
@@ -348,11 +401,11 @@ enum State { S_NONE = 0, S_SETTLE, S_ANALYSE, S_READY, S_REFUSED, S_EMPTY };   /
 enum Why { W_OK = 0, W_NO_SLOT, W_NO_OBJECT, W_NO_SAMPLE, W_SHORT };
 enum Msg { MS_NONE = 0, MS_ANALYSING, MS_NO_SAMPLE, MS_SHORT, MS_NOTHING_LIFTED, MS_DROP_REFUSED, MS_DROPPING, MS_UNDONE,
            MS_COPIED, MS_PASTED, MS_NOTHING_COPIED, MS_BUSY, MS_DISK, MS_KEPT, MS_SNAPPED, MS_FIRST20, MS_FIRST12,
-           MS_TOO_LONG, MS_NOT_RIDING, MS_DROP_FAILED, MS_NOT_NOW, MS_COUNT };
+           MS_TOO_LONG, MS_NOT_RIDING, MS_DROP_FAILED, MS_NOT_NOW, MS_PITCH_ALL, MS_SNAP_ALL, MS_COUNT };
 static const char* const MSG_WORDS[MS_COUNT] = { "", "analysing", "no sample", "too short", "nothing lifted", "drop refused",
                                         "dropping", "undone", "copied", "pasted", "nothing copied", "busy, again",
                                         "disk mode", "kept", "snapped", "first 20 s", "first 12 s", "cut too long",
-                                        "not drum chop", "drop failed", "not now, again" };
+                                        "not drum chop", "drop failed", "not now, again", "pitch to all keys", "snapped all keys" };
 
 // What the header says for a drop the base or the unit refused (docs/sample.md, "The answers").
 static u32 msg_of_refusal(int a, u32 disk) {
@@ -391,7 +444,7 @@ static struct {
     // undo and the clipboard
     u32 undo[KEYS][3];             // start, end, mode of each key before the CHOP view's first write
     u32 has_undo, wrote;
-    u32 clip[REC_WORDS], has_clip, copy_seen, paste_seen, snap_seen;
+    u32 clip[REC_WORDS], has_clip, copy_seen, paste_seen, snap_seen, snap_all_seen, drum_cancel_seen, pitch_all_seen;
     // the drop
     u32 drop_seen, drop_job, drop_place, autochop;
     u32 keep_seen;
@@ -501,7 +554,8 @@ static u32 pm_mark[KEYS], pm_undo_mark[KEYS];
 static u32 pm_slot1;                                    // the slot + 1 whose keys pm_state and pm_mark are of; 0 none
 static u32 play_chosen;                                 // the owner turned the CHOP view's orange knob in this visit
 
-static void pm_forget() { pm_slot1 = 0; for (u32 k = 0; k < (u32)KEYS; ++k) { pm_state[k] = PM_KIT; pm_mark[k] = 0; } }
+static u32 pm_keys;                                     // version 10: pm_slot1's keys hashed as the page last saw them (0 none)
+static void pm_forget() { pm_slot1 = 0; pm_keys = 0; for (u32 k = 0; k < (u32)KEYS; ++k) { pm_state[k] = PM_KIT; pm_mark[k] = 0; } }
 
 // The play mode for key k of the slot, at a chop.
 static void set_play(u32 slot, u32 k, u32 play) {
@@ -512,6 +566,7 @@ static void set_play(u32 slot, u32 k, u32 play) {
     if ((cur >> 29) != play) poke32(at, word);
     pm_state[k] = PM_OURS;
     pm_mark[k] = peek32(at);
+    pm_keys = 0;                                        // drumchop's own write: the watch below starts again from the page
 }
 
 // One key's start and end written, in the order that keeps the start before the end at every moment.
@@ -546,6 +601,7 @@ static COLD void put_undo(u32 slot) {
         pm_state[k] = pm_undo_state[k]; pm_mark[k] = pm_undo_mark[k];   // each mode's owner as it was too
     }
     pm_slot1 = slot + 1u;
+    pm_keys = 0;
     st.has_undo = 0;
     keep_pending = 1;
     st.points_slot = 0;                               // the points put back exactly as they were: not taken for a knob's move
@@ -747,6 +803,9 @@ static void analyse_some(const Smp& w, u32 ms) {
     if (st.state == S_READY && st.tail_end == 0u) owe_tail(w, dropped ? st.limit : w.frames);
 }
 
+static void ov_forget();
+static u32 cols_version;
+static u32 sig_switched = 1;
 // ---------------------------------------------------------------- the memory past the sample's end
 // The drum sampler plays whatever its 20 s of memory hold between a key's points, and TE's knobs move a key's points
 // anywhere in those 20 s. The unit's own drop renders the cut over the start of that memory and leaves the rest as it
@@ -825,6 +884,8 @@ static void clear_tail(const Smp& w, u32 why) {
     st.tail_found += found;
     st.tail_at = to;
     if (to < st.tail_end) return;
+    // version 11: the wave of the memory as it is now, made again once the clear is done (not at each part of it)
+    if (st.tail_found) { ov_forget(); cols_version = 0; ++st.version; }
     if (st.tail_done_logs < 32u) {
         ++st.tail_done_logs;
         op1f_log(3, LOG_FILE, 80, "drumchop: drum %u's memory past the sample cleared to its 20 s: %u frames held sound%s",
@@ -840,12 +901,12 @@ static void clear_tail(const Smp& w, u32 why) {
 static void* doc;
 static u32 doc_tried;
 enum { G_HK = 0, G_HS, G_HC, G_PMG, G_TN, G_MS, G_RI, G_RU, G_CL, G_CR, G_CM, G_CA, G_CB, G_PN, G_AB, G_DF, G_DR,
-       G_P0, G_P1, G_P2, G_P3, G_Q0, G_Q1, G_Q2, G_Q3, G_S0, G_S1, G_S2, G_S3, G_IC, G_COUNT };
+       G_P0, G_P1, G_P2, G_P3, G_Q0, G_Q1, G_Q2, G_Q3, G_S0, G_S1, G_S2, G_S3, G_IC, G_PCM, G_OV, G_PI, G_COUNT };
 // tn and ms are text parts: once a text is set the part is a label, so each is shown and hidden through a group of
 // its own (tnw, msw); hk, hs and hc hold their texts the same way
 static const char* const GROUP[G_COUNT] = { "hk", "hs", "hc", "pmg", "tnw", "msw", "ri", "ru", "cl", "cr", "cm", "ca", "cb",
                                             "pn", "ab", "df", "dr", "p0", "p1", "p2", "p3", "q0", "q1", "q2", "q3",
-                                            "s0", "s1", "s2", "s3", "ic" };
+                                            "s0", "s1", "s2", "s3", "ic", "pcm", "ov", "pi" };
 static void* node[G_COUNT];
 static void* needle_pan;
 static void* needle_ab;
@@ -876,60 +937,22 @@ static char* put_u(char* p, u32 v) {
 static char* put_s(char* p, const char* s) { while (*s) *p++ = *s++; *p = 0; return p; }
 static char* put_signed(char* p, s32 v) { *p++ = v < 0 ? '-' : '+'; return put_u(p, (u32)(v < 0 ? -v : v)); }
 
-// The gain word (0x20000000 = 0 dB) in whole dB, rounded: 20 log10 of the ratio, from log2 by a table.
-static s32 db_of_gain(u32 g) {
-    if (g == 0u) return -99;
-    s32 e = 0;                                        // log2(g / 2^29) = e + log2(m), m in [1, 2)
-    u32 m = g;
-    while (m >= 0x40000000u) { m >>= 1; ++e; }
-    while (m < 0x20000000u) { m <<= 1; --e; }
-    // log2(1 + x) for x in sixteenths, x 256
-    static const u16 L2[17] = { 0, 22, 44, 63, 82, 100, 118, 134, 150, 165, 179, 193, 207, 220, 232, 244, 256 };
-    const u32 i = (m - 0x20000000u) >> 25;           // 0..15
-    const u32 fr = (m >> 17) & 0xffu;                // the rest, in 256ths of a sixteenth
-    const s32 l2 = e * 256 + (s32)L2[i] + (s32)(((u32)(L2[i + 1] - L2[i]) * fr) >> 8);   // log2 x 256
-    // TE's page shows 40 log10 of the word against 0 dB, cut toward 0 (aeroplane's 6498 -> -4, 6958 -> -2: stock3):
-    // dB x 10 = l2 / 256 x 120.41 = l2 x 602 / 1280, then whole dB toward 0
-    const u32 mag = (u32)(l2 < 0 ? -l2 : l2) * 602u / 1280u;
-    const s32 db = (s32)div10(mag);
-    return l2 < 0 ? -db : db;
-}
-
-
-// sin of 0..90 degrees in 32 steps, x 1024
-static const u16 SIN32[33] = { 0, 50, 100, 150, 200, 249, 297, 345, 392, 438, 483, 526, 569, 610, 650, 688, 724, 759,
-                               792, 822, 851, 878, 903, 926, 946, 964, 980, 993, 1004, 1013, 1019, 1023, 1024 };
-// sin and cos (x 1024) of an angle in 128ths of a right angle, -512..512
-static void sincos128(s32 a, s32& sn, s32& cs) {
-    const s32 sign = a < 0 ? -1 : 1;
-    s32 t = a < 0 ? -a : a;
-    if (t > 128 * 4) t = 128 * 4;
-    s32 q = t >> 7, r = t & 127;                      // quadrant, and 0..127 in it
-    s32 s0, c0;
-    {
-        const s32 i = r >> 2, f = r & 3;
-        const s32 s_a = SIN32[i] + (((s32)SIN32[i + 1] - (s32)SIN32[i]) * f >> 2);
-        const s32 c_a = SIN32[32 - i] + (((s32)SIN32[32 - i - (i < 32 ? 1 : 0)] - (s32)SIN32[32 - i]) * f >> 2);
-        s0 = s_a; c0 = c_a;
-    }
-    if (q == 0) { sn = s0; cs = c0; }
-    else if (q == 1) { sn = c0; cs = -s0; }
-    else if (q == 2) { sn = -s0; cs = -c0; }
-    else { sn = -c0; cs = s0; }
-    sn *= sign;
-}
-
-// A needle of the pan dial turned to the pan word: the middle upright, the ends about 155 degrees either side.
+// A needle of the pan dial turned to the pan word as TE's page turns it (version 11, read and held against TE's matrices
+// in the emulator): the angle in radians 5 p - 2.5 (p the pan word / 2^31 divided by 32767 / 32768, in TE's float
+// arithmetic), in 1024ths cut to a whole number; its step of TE's own sine table (1,024 steps a turn, the unit's
+// memory at TE_SINES, filled at its start) by x 2^20 / 2 pi; the cosine a quarter turn on; about the dial's middle
+// (177723, 18789 in 1024ths of a pixel).
+enum : u32 { TE_SINES = 0x08011684u };
 static void turn_needle(void* part, u32 pan) {
-    if (!part) return;
-    const s32 off = (s32)(pan >> 16) - 0x4000;        // -16384..16383
-    const s32 a = (off * 220) >> 14;                  // 155 degrees at the ends (stock2's shots) = 220 128ths
-    s32 sn, cs;
-    sincos128(a, sn, cs);
-    // about the dial's middle (173.558, 18.35): x' = cs x - sn y + e, y' = sn x + cs y + f (in 1024ths)
-    const s32 cx = 177723, cy = 18790;                // the middle x 1024
-    const s32 e = cx - ((cs * cx - sn * cy) >> 10);
-    const s32 f = cy - ((sn * cx + cs * cy) >> 10);
+    if (!part || !span_ok(TE_SINES, 4096u, SD_LO, SD_HI)) return;
+    const fl p = te_norm(pan);
+    const s32 ang = fl_trunc(fl_mul(fl_sub(fl_mul(0x40a00000u, p), 0x40200000u), 0x44800000u));   // (5 p - 2.5) x 1024
+    // (ang x 166886) >> 20, as TE's 64-bit product: |ang| under 2^12, so the product fits 32 bits
+    const s32 step = (ang * 166886) >> 20;
+    const s32 sn = (s32)peek32(TE_SINES + 4u * ((u32)step & 1023u)), cs = (s32)peek32(TE_SINES + 4u * ((u32)(step + 256) & 1023u));
+    const s32 cx = 177723, cy = 18789;
+    const s32 e = cx + ((-cx * cs + cy * sn) >> 10);
+    const s32 f = cy + ((-cx * sn - cy * cs) >> 10);
     const int m[9] = { (int)cs, (int)sn, 0, (int)-sn, (int)cs, 0, (int)e, (int)f, 1024 };
     op1f_move(part, m);
 }
@@ -941,138 +964,651 @@ static void move_x(void* part, s32 x1024) {
 }
 
 // ---------------------------------------------------------------- the view's geometry
-enum { PX0 = 3, PW = 475, LTOP = 40, LBOT = 125, RTOP = 130, RBOT = 215, HALF = 42, OVX = 159, OVW = 264, OVY = 18,
-       OVH = 10, BOX_TOP = 9, BOX_BOT = 29 };
+// Version 11: the KEY view's wave, the zooms' and the strip's are TE's own drum sampler page's, column for column
+// (dc_core.h, "the drum sampler's key wave"): TE's view in its own float arithmetic, its 474 columns from x 3, each
+// column's value from the sample's 64-frame blocks (or the frames themselves in a zoom), the key's gain, the smoothing,
+// the bars both ways from the middle row. The strip: 264 columns from x 158, the left and right blocks mixed.
+enum { PX0 = 3, PW = 475, TW = 474, LTOP = 40, LBOT = 125, RTOP = 130, RBOT = 215, MIDROW = 42, OVX = 158, OVW = 264,
+       OVY = 18, BOX_TOP = 9, BOX_BOT = 29, OV_HALFWORDS = 27563 };
+enum { TE_HALF = 43520, TE_HALF_MONO = 89600, MIDROW_MONO = 87, TE_OV_HALF = 10289 };   // half a panel's height (85 rows; mono 175) and the strip's, in 1024ths
 static const u32 C_WAVE = OP1F_COLOUR(0x1e, 0x25, 0x2b),
                  C_LIGHT = OP1F_COLOUR(0xcd, 0xd0, 0xc2), C_SEAM = OP1F_COLOUR(0x00, 0x00, 0x00),
-                 C_HEAD = OP1F_COLOUR(0xe5, 0x28, 0x17);
-static const u8 CORNER[5] = { 3, 2, 1, 1, 0 };   // the panels' round corners: rows left out at the first five columns
+                 C_HEAD = OP1F_COLOUR(0xe5, 0x28, 0x17),
+                 C_DIM_SHADE = 0x4249u,                  // a flat column in the grey outside the key: the wave 70 %, the grey 30 %
+                 C_DIM_STRIP = 0x8c90u;                  // a flat column of the strip outside the key's box: the light 70 %, black
 
-struct View { u32 v0, v1; u32 kin, kout; int xin, xout; u32 zoom; };
+struct View { u32 v0, v1; u32 kin, kout; int xin, xout; u32 zoom; TeSpan sp; fl a, b; u32 ri_on, ro_on;
+              s32 si, so;                     // version 12: the in's and the out's share of the view, 1024ths, not cut
+              s32 fa0, fa1, fr0, fr1;         // version 12: the fade's ranges, attack [fa0, fa1) and release [fr0, fr1)
+              s32 line_k; u32 fade;           // version 12: the attack as TE's line takes it, and the fade mode
+              s32 cl, cr;                     // version 12: TE's grey outside the key: columns [0, cl) and [cr, 474)
+              u32 wi, wo; };                  // version 12: the key's in and out words the view was made of (the strip's box)
 static View view;
-static u8 col_top[2][PW], col_bot[2][PW];       // each column's bar, rows from the panel's top
+// Version 12: what the frame shows and what the picture will show. A change of the picture (a ruler moved, the grey,
+// a part shown) is drawn by the unit at the next frame, while drumchop paints into this one: so a new view is set into
+// the picture now (view_next) and painted from the next frame on (view), and each frame's wave and picture agree. TE's
+// page draws both in one frame; drumchop 11 painted a new view a frame before its rulers moved (the ease into a zoom
+// showed it: wave and rulers a step apart)
+static View view_next;
+static u32 next_pending, next_build, next_gain, next_frame;
+static u32 fresh_up;   // version 15: the page's first frame (or another drum's): its view painted at once, nothing on the screen to agree with
+static int same_view(const View& a, const View& b) {
+    const u32* p = (const u32*)(const void*)&a;
+    const u32* q = (const u32*)(const void*)&b;
+    for (u32 i = 0; i < (u32)(sizeof(View) / 4u); ++i) if (p[i] != q[i]) return 0;
+    return 1;
+}
+// Version 12: column x (3..476) lies in TE's grey outside the key (the KEY view and the zooms); the CHOP view's own rule
+// as before (none here: its grey is its own)
+static inline int out_of_key(int x) {
+    if (st.chop) return 0;
+    const int c = x - (int)PX0;
+    return c < view.cl || c >= view.cr;
+}
+static s16 col_v[2][TW];                        // each column's value before the gain (a sample >> 5: 1024 full scale)
+static u8 col_top[2][TW], col_bot[2][TW];       // each column's bar, rows from the panel's top, both inclusive
+static u32 cols_gain = 1024u;                   // TE's gain factor the rows were made with (1024: 0 dB)
+static s16 ov_v[OVW];
 static u8 ov_top[OVW], ov_bot[OVW];
-static u32 cols_version;
 
-// x (in 1024ths of a pixel) of frame f in the view
+// x (in 1024ths of a pixel) of frame f in the view: TE's columns, x 3 + (f - sf) / step
 static s32 x_of(const View& v, u32 f) {
-    if (f <= v.v0) return (s32)(PX0 * 1024 - 512);
-    const u32 span = v.v1 - v.v0;
-    if (span == 0u) return (s32)(PX0 * 1024 - 512);
-    u32 d = f - v.v0;
+    if ((s32)f <= v.sp.sf || v.sp.ef <= v.sp.sf) return (s32)(PX0 * 1024);
+    const u32 span = (u32)(v.sp.ef - v.sp.sf);
+    u32 d = (u32)((s32)f - v.sp.sf);
     if (d > span) d = span;
-    // 2.5 + d x 475 / span, in 1024ths: d x 475 fits 32 bits for d under 9 M frames
-    const u32 px = udiv(d * (u32)PW, span);
-    const u32 frac = udiv((d * (u32)PW - px * span) << 10 >> 0, span);
-    return (s32)(2560 + (px << 10) + (frac > 1023u ? 1023u : frac));
+    const u32 px = udiv(d * (u32)TW, span);              // d x 474 fits 32 bits for d under 9 M frames
+    const u32 frac = udiv((d * (u32)TW - px * span) << 10 >> 0, span);
+    return (s32)(PX0 * 1024 + (px << 10) + (frac > 1023u ? 1023u : frac));
 }
 
-static void column_range(const View& v, u32 c, u32& f0, u32& f1) {
-    const u32 span = v.v1 - v.v0;
-    f0 = v.v0 + udiv(c * span, (u32)PW) ;
-    f1 = v.v0 + udiv((c + 1u) * span, (u32)PW);
-    if (f1 <= f0) f1 = f0 + 1u;
+// The sample at memory frame f of channel ch, 0 outside the sound's memory
+static inline s32 mem_at(const Smp& w, s32 f, u32 ch) {
+    if (f < 0 || (u32)f >= cap_of(w.stereo)) return 0;
+    return w.stereo ? w.d[((u32)f << 1) + (ch & 1u)] : w.d[f];
 }
-
-// Each column's least and greatest, read from the peaks, or from the sample where a column is short. `upto`: the frames
-// analysed so far (version 6 draws the KEY view while the analysis runs): past them a column is read from the sample when
-// it is short (256 frames or fewer), else left flat until the analysis reaches it; the strip the same by hops.
-enum { EARLY_READ = 256 };
-static void build_columns(const Smp& w, u32 upto) {
-    const s16* d = w.d;
-    for (u32 c = 0; c < (u32)PW; ++c) {
-        u32 f0, f1;
-        column_range(view, c, f0, f1);
-        for (u32 ch = 0; ch < 2u; ++ch) {
-            s32 lo = 0, hi = 0;
-            if (f0 >= w.frames) { lo = hi = 0; }
-            else if (f1 - f0 >= (u32)PEAK && (f1 <= upto || f1 - f0 > (u32)EARLY_READ)) {
-                if (f1 <= upto) peaks_range(*an, ch, f0, f1, lo, hi);
-                else lo = hi = 0;                        // not analysed yet: flat until it is
-            } else {
-                lo = 32767; hi = -32768;
-                const u32 e = f1 < w.frames ? f1 : w.frames;
-                const u32 sh = w.stereo, step = 1u + sh;
-                const s16* p = d + (f0 << sh) + (ch & sh);        // this channel (mono: the one) of frame f0
-                for (u32 n = e - f0; n != 0u; --n, p += step) {
-                    const s32 x = *p;
-                    if (x < lo) lo = x;
-                    if (x > hi) hi = x;
-                }
+// TE's overview, halfword h (stereo: block h / 2, left then right; mono: block h): the block's first sample of the
+// greatest size, from the memory as it is now (TE makes it when a sample loads; drumchop reads the frames, so a memory
+// it cleared shows as silence)
+// TE's overview kept as it is worked out (version 11: a view's columns read each block once while the sample stays;
+// forgotten when the sample changes or drumchop clears its memory): 64 frames a block read once, both channels
+static s16 ov_cache[OV_HALFWORDS];
+static u32 ov_valid[(OV_HALFWORDS + 31) / 32];
+static u32 ov_gen;                                   // version 12: counts each forgetting (the strip is kept until one)
+static void ov_forget() { for (u32 i = 0; i < (u32)(OV_HALFWORDS + 31) / 32u; ++i) ov_valid[i] = 0; ++ov_gen; }
+static s32 ov_half(const Smp& w, s32 h) {
+    if (h < 0 || h >= (s32)OV_HALFWORDS) return 0;
+    const u32 uh = (u32)h;
+    if (ov_valid[uh >> 5] & (1u << (uh & 31u))) return ov_cache[uh];
+    const u32 b = w.stereo ? uh >> 1 : uh;
+    const u32 cap = cap_of(w.stereo);
+    u32 f0 = b << 6, f1 = f0 + 64u;
+    if (f1 > cap) f1 = cap;
+    if (w.stereo) {
+        s32 bl = 0, br = 0;
+        if (f0 < cap) {
+            // a frame a word (left low); the size of each half without a branch: |x|, 32768 taken as 32767
+            const u32* p = (const u32*)(const void*)(w.d + (f0 << 1));
+            s32 sl = 0, sr = 0;
+            for (u32 f = f0; f < f1; ++f) {
+                const u32 v = *p++;
+                const s32 l = (s32)(s16)(v & 0xffffu), r = (s32)v >> 16;
+                s32 al = (l ^ (l >> 31)) - (l >> 31), ar = (r ^ (r >> 31)) - (r >> 31);
+                al -= al >> 15; ar -= ar >> 15;
+                if (al > sl) { sl = al; bl = l; }
+                if (ar > sr) { sr = ar; br = r; }
             }
+        }
+        const u32 hl = uh & ~1u;
+        ov_cache[hl] = (s16)bl;
+        if (hl + 1u < (u32)OV_HALFWORDS) ov_cache[hl + 1u] = (s16)br;
+        ov_valid[hl >> 5] |= 3u << (hl & 31u);           // hl even: both bits in the one word
+    } else {
+        s32 best = 0;
+        if (f0 < cap) { const s16* p = w.d + f0; for (u32 f = f0; f < f1; ++f, ++p) if (te_size(*p) > te_size(best)) best = *p; }
+        ov_cache[uh] = (s16)best;
+        ov_valid[uh >> 5] |= 1u << (uh & 31u);
+    }
+    return ov_cache[uh];
+}
+
+// The values of n columns over span s: mode 0 left, 1 right, 2 the strip (left and right mixed)
+static void te_columns(const Smp& w, const TeSpan& s, u32 n, u32 mode, s16* out) {
+    const s32 per = w.stereo ? 2 : 1;
+    const s32 off = mode == 1u && w.stereo ? 1 : 0;
+    if (mode == 2u || te_coarse(s)) {
+        for (u32 i = 0; i < n; ++i) {
+            const s32 h = per * fl_trunc(fl_scale2(te_x(s, i), -6)) + (mode == 2u ? 0 : off);
+            if (mode == 2u) {
+                // TE: each half >> 1, added with saturation, >> 5
+                s32 m = (ov_half(w, h) >> 1) + (ov_half(w, h + 1) >> 1);
+                m = m > 32767 ? 32767 : m < -32768 ? -32768 : m;
+                out[i] = (s16)(m >> 5);
+            } else out[i] = (s16)(ov_half(w, h) >> 5);
+        }
+        return;
+    }
+    s32 cnt = fl_trunc(s.step);
+    if (cnt < 1) cnt = 1;
+    const u32 ch = (u32)off;
+    for (u32 i = 0; i < n; ++i) {
+        const s32 f = fl_trunc(te_x(s, i));
+        s32 best = 0;
+        for (s32 j = 0; j < cnt; ++j) { const s32 x = mem_at(w, f + j, ch); if (te_size(x) > te_size(best)) best = x; }
+        out[i] = (s16)(best >> 5);
+    }
+}
+
+// Version 12: a stereo sound's columns of TE's overview (the KEY view) for both channels in one pass: one block a
+// column, its place worked out once for both halves
+static void te_columns_coarse_lr(const Smp& w, const TeSpan& s, u32 n, s16* outl, s16* outr) {
+    for (u32 i = 0; i < n; ++i) {
+        const s32 h = 2 * fl_trunc(fl_scale2(te_x(s, i), -6));
+        outl[i] = (s16)(ov_half(w, h) >> 5);
+        outr[i] = (s16)(ov_half(w, h + 1) >> 5);
+    }
+}
+// Version 12: a stereo sound's columns of the frames themselves (a zoom, the ease into one) for both channels in one
+// pass, as te_columns finds each: the first frame of greatest saturated size over the column's frames, a channel apart;
+// the column's place worked out once for both, and the frames read a word at a time
+static void te_columns_lr(const Smp& w, const TeSpan& s, u32 n, s16* outl, s16* outr) {
+    s32 cnt = fl_trunc(s.step);
+    if (cnt < 1) cnt = 1;
+    const s32 cap = (s32)cap_of(1u);
+    const u32* p = (const u32*)(const void*)w.d;
+    for (u32 i = 0; i < n; ++i) {
+        const s32 f = fl_trunc(te_x(s, i));
+        s32 bl = 0, br = 0, sl = 0, sr = 0;
+        const s32 j0 = f < 0 ? -f : 0, j1 = f + cnt > cap ? cap - f : cnt;   // frames outside the memory read as 0
+        for (s32 j = j0; j < j1; ++j) {
+            const u32 v = p[f + j];
+            const s32 l = (s32)(s16)(v & 0xffffu), r = (s32)v >> 16;
+            s32 al = (l ^ (l >> 31)) - (l >> 31), ar = (r ^ (r >> 31)) - (r >> 31);
+            al -= al >> 15; ar -= ar >> 15;
+            if (al > sl) { sl = al; bl = l; }
+            if (ar > sr) { sr = ar; br = r; }
+        }
+        outl[i] = (s16)(bl >> 5); outr[i] = (s16)(br >> 5);
+    }
+}
+
+// Each column's bar from its value and the gain: the KEY view's smoothed both ways, a zoom's from the middle to the
+// value (version 10's gain turn remakes only this, from the kept values)
+static void rows_of_values() {
+    const u32 k = cols_gain;
+    const u32 mono = an && !an->stereo;                  // a mono sound: one panel from row 40 to 215 (TE's page)
+    const s32 mid = mono ? (s32)MIDROW_MONO : (s32)MIDROW, half = mono ? (s32)TE_HALF_MONO : (s32)TE_HALF, most = mono ? 175 : 85;
+    for (u32 ch = 0; ch < (mono ? 1u : 2u); ++ch) {
+        s32 sm = 0;
+        for (u32 c = 0; c < (u32)TW; ++c) {
+            const s32 v = te_scaled(col_v[ch][c], k);
             s32 top, bot;
-            if (view.zoom) {                              // a frame a column: filled from the middle to the sample
-                const s32 v = (lo + hi) >> 1;
-                const s32 y = 42 - ((v * HALF) >> 15);
-                top = v >= 0 ? y : 42; bot = v >= 0 ? 42 : y;
-            } else {                                      // the drum sampler's bars: the column's greatest swing, both ways
-                const s32 amp = ((hi > -lo ? hi : -lo) * HALF) >> 15;
-                top = 42 - amp; bot = 42 + amp;
+            if (view.zoom) {
+                const s32 a = (v * half >> 10) >> 10;
+                top = a > 0 ? mid - a : mid; bot = a > 0 ? mid : mid - a;
+            } else {
+                sm = te_smooth(sm, v);
+                const s32 a = (sm * half >> 10) >> 10;
+                top = mid - a; bot = mid + a;
             }
-            top = clampi(top, 0, 84); bot = clampi(bot, 0, 84);
-            if (bot < top) bot = top;
-            col_top[ch][c] = (u8)top; col_bot[ch][c] = (u8)(bot + 1);
+            col_top[ch][c] = (u8)clampi(top, 0, most); col_bot[ch][c] = (u8)clampi(bot, 0, most);
         }
     }
-    // the overview: the slot's whole capacity over 264 columns (as TE's strip: a sample shorter than 20 s ends before
-    // the strip does), each column's mean level x 10 px (fitted to stock's strips of two kits: within 1.4 px)
-    const u32 cap = cap_of(w.stereo);
+}
+
+static void build_columns(const Smp& w) {
+    const u32 n = (u32)TW;
+#ifndef DC_HOST
+    if (!span_ok((u32)(unsigned long)w.d, cap_of(w.stereo) << (1u + w.stereo), RAM_LO, RAM_HI)) {
+        for (u32 ch = 0; ch < 2u; ++ch) for (u32 c = 0; c < n; ++c) col_v[ch][c] = 0;
+        for (u32 c = 0; c < (u32)OVW; ++c) ov_v[c] = 0;
+        rows_of_values();
+        return;
+    }
+#endif
+    if (w.stereo && !te_coarse(view.sp)) te_columns_lr(w, view.sp, n, col_v[0], col_v[1]);   // version 12: one pass
+    else if (w.stereo) te_columns_coarse_lr(w, view.sp, n, col_v[0], col_v[1]);
+    else { te_columns(w, view.sp, n, 0, col_v[0]); te_columns(w, view.sp, n, 1, col_v[1]); }
+    rows_of_values();
+    // the strip: the whole capacity over 264 columns (as TE's: a sample shorter than 20 s ends before the strip does);
+    // version 12: made again only when the sample (or what drumchop cleared of its memory) changed, not with the view
+    static u32 strip_sig = 0, strip_gen = 0xffffffffu, strip_stereo = 2u;
+    if (strip_sig == st.sig && strip_gen == ov_gen && strip_stereo == w.stereo && st.sig) return;
+    strip_sig = st.sig; strip_gen = ov_gen; strip_stereo = w.stereo;
+    TeSpan whole;
+    te_span(0u, (fl)FL_ONE, cap_of(w.stereo), (u32)OVW, whole);
+    te_columns(w, whole, (u32)OVW, 2, ov_v);
+    s32 sm = 0;
     for (u32 c = 0; c < (u32)OVW; ++c) {
-        const u32 f0 = udiv(c * (cap >> 4), (u32)OVW) << 4, f1 = udiv((c + 1u) * (cap >> 4), (u32)OVW) << 4;
-        u32 h0 = f0 / (u32)HOP, h1 = f1 / (u32)HOP;
-        if (h1 <= h0) h1 = h0 + 1u;
-        if (h1 > an->hops) h1 = an->hops;
-        if (h1 > upto / (u32)HOP) h1 = upto / (u32)HOP;   // the hops analysed so far
-        s32 amp = 0;
-        if (h0 < h1) {
-            u32 sum = 0;
-            for (u32 h = h0; h < h1; ++h) sum += an->en[h];
-            const u32 mean = udiv(sum, (h1 - h0) * 16u);          // the hops keep sum |mix| >> 4 a 64 frames
-            amp = (s32)((mean * (u32)OVH) >> 15);
-        }
-        if (amp > OVH) amp = OVH;
-        ov_top[c] = (u8)(OVY - amp); ov_bot[c] = (u8)(OVY + amp + 1);
+        sm = te_smooth(sm, ov_v[c]);
+        const s32 a = (sm * (s32)TE_OV_HALF >> 10) >> 10;
+        ov_top[c] = (u8)(OVY - a); ov_bot[c] = (u8)(OVY + a);
     }
 }
 
 // ---------------------------------------------------------------- painting
-static inline int corner_rows(u32 c) {
-    if (c < 5u) return CORNER[c];
-    if (c >= (u32)PW - 5u) return CORNER[(u32)PW - 1u - c];
-    return 0;
-}
 
-// The channel letters' boxes (L above, R below): the waves leave them alone, so the unit's own letters show.
-enum { LETTER_X0 = 5, LETTER_X1 = 18, LETTER_DY0 = 2, LETTER_DY1 = 17 };
-static inline int letter_rows(int x, int top, int& y0, int& y1) {
-    if (x < LETTER_X0 || x > LETTER_X1) return 0;
-    y0 = top + LETTER_DY0; y1 = top + LETTER_DY1;
-    return 1;
+// Version 12: a column of pixels written straight into the frame's canvas (480 columns of 256 pixels, the column of
+// x = 479 first, as canvas_at reads it): the base's op1f_paint_box writes the same words, one call each; the panels'
+// thousand columns a picture cost more in calls than in pixels. Cut to the screen as the base cuts.
+static inline void paint_col(void* cv, int x, int y, int h, u32 colour) {
+#ifdef DC_HOST
+    op1f_paint_box(cv, x, y, 1, h, colour);
+#else
+    if (x < 0 || x > 479 || h <= 0) return;
+    if (y < 0) { h += y; y = 0; }
+    if (y + h > 224) h = 224 - y;
+    if (h <= 0) return;
+    volatile u16* at = (volatile u16*)cv + (u32)y + ((479u - (u32)x) << 8);
+    const u16 c = (u16)colour;
+    for (int i = 0; i < h; ++i) at[i] = c;
+#endif
 }
 
 static void bar(void* cv, int x, int y0, int y1, int top, unsigned colour) {
-    int a, b;
-    if (letter_rows(x, top, a, b) && y0 < b && y1 > a) {   // the bar, around the letter's box
-        if (y0 < a) op1f_paint_box(cv, x, y0, 1, a - y0, colour);
-        if (y1 > b) op1f_paint_box(cv, x, b, 1, y1 - b, colour);
-        return;
-    }
-    if (y1 > y0) op1f_paint_box(cv, x, y0, 1, y1 - y0, colour);
+    (void)top;                                   // version 11: TE's wave covers the L and R letters, as the unit's page
+    if (y1 > y0) paint_col(cv, x, y0, y1 - y0, colour);
 }
 
-static void paint_panels(void* cv) {
-    const int rin0 = (view.xin >> 10) - 1, rout0 = (view.xout >> 10) - 1;   // the rulers' columns (x - 1 .. x + 1)
-    for (u32 c = 0; c < (u32)PW; ++c) {
-        const int x = (int)PX0 + (int)c;
-        if ((x >= rin0 && x <= rin0 + 2) || (x >= rout0 && x <= rout0 + 2)) continue;
-        const int inset = corner_rows(c);
-        for (u32 ch = 0; ch < 2u; ++ch) {
-            const int top = ch ? RTOP : LTOP, bot = ch ? RBOT : LBOT;
-            int y0 = top + col_top[ch][c], y1 = top + col_bot[ch][c];
-            if (y0 < top + inset) y0 = top + inset;
-            if (y1 > bot - inset) y1 = bot - inset;
-            bar(cv, x, y0, y1, top, C_WAVE);
+// The canvas's pixel at (x, y): the frame's buffer, 480 columns of 256 pixels, the column of x = 479 first (the base's
+// paint unit says so); the page test's canvas is rows of 480
+static inline u32 canvas_at(void* cv, int x, int y) {
+#ifdef DC_HOST
+    return host_canvas_at(cv, x, y);
+#else
+    return ((const volatile u16*)cv)[(u32)y + ((479u - (u32)x) << 8)];
+#endif
+}
+// TE draws the L and R letters, the panels' round corners and the rulers over its wave; drumchop's wave is painted
+// after the picture, so there it reads what the picture put on the canvas. A pixel of the ground gets the wave. A
+// pixel that a letter, corner or ruler covers (wholly or at its edge) has colour p = c over the ground at a coverage
+// the picture's drawing chose, in 256ths, each RGB565 channel cut down: the coverages that give p in every channel are
+// found, and c is drawn over the wave at their middle (what TE's own drawing gives, held against its page in the
+// emulator pixel for pixel).
+static const u32 C_SHADE = OP1F_COLOUR(0xa2, 0xa4, 0xa6), C_RIN = OP1F_COLOUR(0x8a, 0x65, 0x3c),
+                 C_ROUT = OP1F_COLOUR(0x5b, 0x66, 0x70);
+static u32 recompose_work(u32 p, u32 bg, u32 c, u32 w);
+static u32 recompose_work8(u32 p, u32 bg, u32 c, u32 w);
+static u32 recompose(u32 p, u32 bg, u32 c, u32 w) {     // a few hundred pixels a frame, most of them alike: kept
+    if (p == c) return c;                                // wholly covered
+    static u32 in_[64][2], out_[64];
+    const u32 a = p << 16 | bg, b = c << 16 | w;
+    const u32 i = (a * 0x9e3779b1u ^ b * 0x85ebca6bu) >> 26;
+    if (in_[i][0] == a && in_[i][1] == b && (a | b)) return out_[i];
+    const u32 v = recompose_work(p, bg, c, w);
+    in_[i][0] = a; in_[i][1] = b; out_[i] = v;
+    return v;
+}
+// Version 12: TE's own blend of a colour over the canvas (its anti-aliased filler, 0x8fc39b38): the alpha in 32nds, the
+// colours split into 0x07e0f81f, bg + ((c - bg) x a >> 5) in 32-bit words, then joined again
+static inline u32 te_split(u32 c) { return (c | c << 16) & 0x07e0f81fu; }
+static inline u32 te_blend(u32 c, u32 bg, u32 a) {
+    const u32 b = te_split(bg), r = (b + (((te_split(c) - b) * a) >> 5)) & 0x07e0f81fu;
+    return (r | r >> 16) & 0xffffu;
+}
+static u32 recompose_work(u32 p, u32 bg, u32 c, u32 w) {
+    // the alphas (of 32) at which c over bg gives p, as TE's filler blends; c over w at their middle
+    u32 lo = 33u, hi = 0u;
+    for (u32 a = 0; a <= 32u; ++a) if (te_blend(c, bg, a) == p) { if (lo > 32u) lo = a; hi = a; }
+    if (lo <= 32u) return te_blend(c, w, (lo + hi) >> 1);
+    return recompose_work8(p, bg, c, w);                 // none: version 11's 256ths
+}
+static u32 recompose_work8(u32 p, u32 bg, u32 c, u32 w) {
+    static const u8 SH[3] = { 11, 5, 0 }, MASK[3] = { 31, 63, 31 };
+    s32 lo = 0, hi = 256;
+    for (u32 k = 0; k < 3u; ++k) {
+        const s32 P = (s32)((p >> SH[k]) & MASK[k]), B = (s32)((bg >> SH[k]) & MASK[k]), C = (s32)((c >> SH[k]) & MASK[k]);
+        if (C == B) continue;
+        // (B x 256 + (C - B) a) >> 8 == P
+        s32 a0, a1;
+        if (C < B) {
+            const u32 d = (u32)(B - C);
+            const s32 n0 = B * 256 - P * 256 - 255, n1 = B * 256 - P * 256;
+            a0 = n0 <= 0 ? 0 : (s32)udiv((u32)n0 + d - 1u, d);
+            a1 = n1 < 0 ? -1 : (s32)udiv((u32)n1, d);
+        } else {
+            const u32 d = (u32)(C - B);
+            const s32 n0 = P * 256 - B * 256, n1 = P * 256 + 255 - B * 256;
+            a0 = n0 <= 0 ? 0 : (s32)udiv((u32)n0 + d - 1u, d);
+            a1 = n1 < 0 ? -1 : (s32)udiv((u32)n1, d);
         }
+        if (a0 > lo) lo = a0;
+        if (a1 < hi) hi = a1;
+    }
+    if (p == c) return c;                                // wholly covered
+    if (lo > hi) return p;                               // nothing of c over the ground gives p: leave it
+    const u32 a = (u32)((lo + hi) >> 1);
+    u32 out = 0;
+    for (u32 k = 0; k < 3u; ++k) {
+        const u32 C = (c >> SH[k]) & MASK[k], W = (w >> SH[k]) & MASK[k];
+        out |= ((C * a + W * (256u - a)) >> 8) << SH[k];
+    }
+    return out;
+}
+static u32 recompose_cover(u32 w, u32 a) {             // black at cover a (256ths) over w
+    return (((w >> 11 & 31u) * (256u - a)) >> 8) << 11 | (((w >> 5 & 63u) * (256u - a)) >> 8) << 5 | (((w & 31u) * (256u - a)) >> 8);
+}
+static void bar_under(void* cv, int x, int y0, int y1, u32 colour, u32 bg, u32 over, int top) {
+    int run = -1;                                        // pixels of one colour painted a run at a time
+    u32 run_c = 0;
+    for (int y = y0; y < y1; ++y) {
+        u32 p = canvas_at(cv, x, y);
+        if (y == top && p == C_SEAM) p = bg;             // the row above the picture's panel: TE's wave reaches it
+        const int keep = p == over;                      // wholly under the letter, corner or ruler: nothing to paint
+        const u32 c = keep ? 0u : p == bg ? colour : recompose(p, bg, over, colour);
+        if (run >= 0 && (keep || c != run_c)) { paint_col(cv, x, run, y - run, run_c); run = -1; }
+        if (!keep && run < 0) { run = y; run_c = c; }
+    }
+    if (run >= 0) paint_col(cv, x, run, y1 - run, run_c);
+}
+
+// Version 12: the last row of column c (0..473) of a panel that TE's fade greys (top when none: no fade, or the CHOP view)
+static inline s32 fade_row(u32 c, s32 top, s32 bot) {
+    if (st.chop || (view.fa1 <= view.fa0 && view.fr1 <= view.fr0)) return top;
+    return fade_split(c, view.fa0, view.fa1, view.fr0, view.fr1, top, bot);
+}
+// A pixel of the picture over the light ground (a letter's, a corner's or a ruler's edge, or the ground itself) made the
+// same over TE's grey: the cover found from the pixel, then the colour over the grey at it
+static inline u32 over_grey(u32 p, u32 over) {
+    if (p == C_LIGHT) return C_SHADE;
+    if (p == over) return over;
+    return recompose(p, C_LIGHT, over, C_SHADE);
+}
+// Version 12: the rulers' columns and the picture's pixel of each at its panel's second row (the ruler over the ground,
+// alike all the way down), read before anything is painted in the frame
+enum { RCOLS = 6 };
+static int rul_x[RCOLS], rul_n;
+static u32 rul_over[RCOLS], rul_p0[2][RCOLS], rul_ps[RCOLS];
+static void rulers_read(void* cv, u32 mono) {
+    const int rin0 = (view.xin >> 10) - 1, rout0 = (view.xout >> 10) - 1;
+    rul_n = 0;
+    for (int k = 0; k < 3; ++k) {
+        if (view.ri_on && rin0 + k >= (int)PX0 && rin0 + k <= 476) { rul_x[rul_n] = rin0 + k; rul_over[rul_n++] = C_RIN; }
+        if (view.ro_on && rout0 + k >= (int)PX0 && rout0 + k <= 476) { rul_x[rul_n] = rout0 + k; rul_over[rul_n++] = C_ROUT; }
+    }
+    for (u32 ch = 0; ch < (mono ? 1u : 2u); ++ch)
+        for (int n = 0; n < rul_n; ++n) rul_p0[ch][n] = canvas_at(cv, rul_x[n], (ch ? RTOP : LTOP) + 1);
+    // version 12: and over the black between the panels (stereo): a second reading of the same edge's alpha
+    for (int n = 0; n < rul_n; ++n) rul_ps[n] = mono ? 0xffffffffu : canvas_at(cv, rul_x[n], 127);
+}
+// A ruler's edge pixel over the wave (or anything): the alphas at which the ruler over its ground gives the picture's
+// pixel, narrowed by the same edge over the black between the panels; the ruler over w at their middle
+static u32 ruler_over(int x, u32 ch, u32 bg, u32 over, u32 w) {
+    int n = 0;
+    while (n < rul_n && rul_x[n] != x) ++n;
+    const u32 p0 = n < rul_n ? rul_p0[ch][n] : C_LIGHT, ps = n < rul_n ? rul_ps[n] : 0xffffffffu;
+    if (p0 == over) return over;
+    if (p0 == bg) return w;
+    u32 lo = 33u, hi = 0u;
+    for (u32 a = 0; a <= 32u; ++a)
+        if (te_blend(over, bg, a) == p0 && (ps > 0xffffu || te_blend(over, 0u, a) == ps)) { if (lo > 32u) lo = a; hi = a; }
+    if (lo <= 32u) return te_blend(over, w, (lo + hi) >> 1);
+    return recompose(p0, bg, over, w);
+}
+// Version 12: a ruler's head (the picture's rect at rows 35..39 and 215..219, which TE's page draws over the panel's
+// first row, 40, and the right panel's last, 215) over the wave where the wave reaches that row
+static void head_over(void* cv, int x, int y, u32 bg, u32 colour) {
+    const u32 p = canvas_at(cv, x, y);
+    if (p == bg) { paint_col(cv, x, y, 1, colour); return; }
+    const int din = x - (view.xin >> 10), dout = x - (view.xout >> 10);
+    const u32 over = (din < 0 ? -din : din) <= (dout < 0 ? -dout : dout) ? C_RIN : C_ROUT;
+    paint_col(cv, x, y, 1, p == over ? over : recompose(p, bg, over, colour));
+}
+static u32 ruler_p0(u32 ch, int x) { for (int n = 0; n < rul_n; ++n) if (rul_x[n] == x) return rul_p0[ch][n]; return C_LIGHT; }
+// Version 12: TE's fade shade: the rows of each column from the panel's top + 1 down to the split greyed, under the wave
+// (the wave's rows are left as painted), the picture's letters, corners and rulers over the grey as over the light
+static void paint_fade(void* cv, u32 mono) {
+    if (st.chop || (view.fa1 <= view.fa0 && view.fr1 <= view.fr0)) return;
+    const int rin0 = (view.xin >> 10) - 1, rout0 = (view.xout >> 10) - 1;
+    for (u32 c = 0; c < (u32)TW; ++c) {
+        const int x = (int)PX0 + (int)c;
+        const int on_in = view.ri_on && x >= rin0 && x <= rin0 + 2, on_out = view.ro_on && x >= rout0 && x <= rout0 + 2;
+        const int shaded = out_of_key(x);
+        if (shaded && !on_in && !on_out) continue;           // outside the key: grey already
+        const u32 over = on_in ? C_RIN : on_out ? C_ROUT : C_SEAM;
+        for (u32 ch = 0; ch < (mono ? 1u : 2u); ++ch) {
+            const s32 top = ch ? RTOP : LTOP, pb = top + (mono ? 175 : 85);
+            const s32 split = fade_row(c, top, pb);
+            if (split <= top) continue;
+            const s32 y0 = top + col_top[ch][c], y1 = top + col_bot[ch][c] + 1;   // the wave's rows [y0, y1)
+            const int edge = x <= 18 || x >= 471;
+            const u32 p0 = (on_in || on_out) ? ruler_p0(ch, x) : 0u;
+            for (s32 y = top + 1; y <= split; ) {
+                if (y >= y0 && y < y1) { y = y1; continue; }
+                const s32 end = y < y0 && y0 <= split + 1 ? y0 : split + 1;   // a run of ground rows
+                if (on_in || on_out) { paint_col(cv, x, y, end - y, shaded ? p0 : over_grey(p0, over)); y = end; continue; }
+                if (!edge) { paint_col(cv, x, y, end - y, C_SHADE); y = end; continue; }
+                for (; y < end; ++y) {                       // the letters' and corners' rows: each pixel as it is
+                    const u32 p = (y < top + 19 || y > pb - 4) ? canvas_at(cv, x, y) : C_LIGHT;
+                    paint_col(cv, x, y, 1, over_grey(p, over));
+                }
+            }
+        }
+    }
+}
+// Version 12: TE's fade line, while shift is held: one per range and panel, through TE's own line (0x11a0a29c: two points
+// in 1024ths of a pixel, the half width, the colour; drawn where the page draws), from the in at the panel's bottom to the
+// attack's end at its top (the release: from its start at the top to the out at the bottom). TE draws it under the
+// picture: the rulers' columns are made again over it (the ground or wave under each ruler first, the line, then the
+// ruler over what the line left).
+#ifdef DC_HOST
+void host_line(const s32* p1, const s32* p2, s32 half, u32 colour);
+#endif
+typedef void (*LineFn)(u32 unused, const s32* p1, const s32* p2, s32 half, const u32* colour);
+static const u32 TE_LINE = 0x11a0a29cu, TE_LINE_COLOUR = 0xff70665bu;
+static void te_line(s32 x1, s32 y1, s32 x2, s32 y2) {
+    const s32 p1[2] = { x1, y1 }, p2[2] = { x2, y2 };
+    static const u32 colour = TE_LINE_COLOUR;
+#ifdef DC_HOST
+    host_line(p1, p2, 1024, colour);
+#else
+    ((LineFn)TE_LINE)(0u, p1, p2, 1024, &colour);
+#endif
+}
+static inline s32 x474(s32 i) { return 474 * i + (i >> 1); }   // (i x 485888) >> 10: i x 474.5, cut down
+static void paint_fade_line(void* cv, u32 mono) {
+    // TE draws the line by the fade mode alone: at ATTACK 0 too (then upright, over the in ruler and half a pixel past it)
+    const u32 att = view.fade == 0u || view.fade == 2u, rel = view.fade == 1u || view.fade == 2u;
+    if (st.chop || (!att && !rel)) return;
+    const s32 xi = x474(view.si) + 3072, xo = x474(view.so) + 3072;
+    const u32 span = view.so > view.si ? (u32)(view.so - view.si) : 0u;
+    const s32 m = (s32)((span * (u32)(view.line_k < 0 ? 0 : view.line_k)) >> 10), len = x474(m);
+    // the rulers' columns: where the line may reach one (within 3 px of it), their ground or wave put back under them
+    // first, the picture's pixel kept to lay over the line after; the rest of each column is left as it is
+    enum { RROWS = 178 };
+    static u32 keep_px[RCOLS][RROWS];
+    static u8 near_px[RCOLS][RROWS];
+    const int nc = rul_n;
+    for (u32 ch = 0; ch < (mono ? 1u : 2u); ++ch) {
+        const s32 top = ch ? RTOP : LTOP, pb = top + (mono ? 175 : 85), h = pb - top;
+        const s32 t1024 = top << 10, b1024 = pb << 10;
+        for (int n = 0; n < nc; ++n) {
+            const int x = rul_x[n];
+            const u32 c = (u32)(x - (int)PX0);
+            const int shaded = out_of_key(x);
+            const s32 split = fade_row(c, top, pb), y0 = top + col_top[ch][c], y1 = top + col_bot[ch][c] + 1;
+            const u32 wave = col_top[ch][c] == col_bot[ch][c] && shaded ? C_DIM_SHADE : C_WAVE;
+            const s32 mid = (x << 10) + 512;
+            const int core = rul_p0[ch][n] == rul_over[n];                  // the ruler's whole column: no ground to put back
+            // the rows (from the bottom, 0 .. h) where a line's middle lies within 3 px of this column's: its x moves
+            // len over h rows, so they are an interval, found by two divisions (all or none for an upright line)
+            u32 lo = 0xffffffffu, hi = 0;
+            for (int k = 0; k < 2; ++k) {
+                if (k == 0 ? !att : !rel) continue;
+                const s32 x0 = k == 0 ? xi : xo, sign = k == 0 ? 1 : -1;        // the line's x at the bottom row
+                // x(r) = x0 + sign x len x r / h, r = bottom - y; |x(r) - mid| < 3072
+                const s32 d = mid - x0;                                         // the distance at the bottom
+                if (len == 0) { if (d > -3072 && d < 3072) { lo = 0; hi = (u32)h; } continue; }
+                // sign x len x r / h in (d - 3072, d + 3072)
+                const s32 e0 = sign > 0 ? d - 3072 : -(d + 3072), e1 = sign > 0 ? d + 3072 : -(d - 3072);   // len r / h in (e0, e1)
+                if (e1 <= 0) continue;
+                const u32 r0 = e0 < 0 ? 0u : udiv((u32)e0 * (u32)h, (u32)len), r1 = udiv((u32)e1 * (u32)h + (u32)len - 1u, (u32)len);
+                if (r0 > (u32)h) continue;
+                if (r0 < lo) lo = r0;
+                if ((r1 > (u32)h ? (u32)h : r1) > hi) hi = r1 > (u32)h ? (u32)h : r1;
+            }
+            for (s32 y = top; y <= pb + 1; ++y) near_px[n][y - top] = 0;
+            if (lo > hi) continue;
+            // rows pb - hi .. pb - lo, and the seams next to them (one row past each end of the line)
+            const s32 ya = pb - (s32)hi - 1 < top ? top : pb - (s32)hi - 1, yb = pb - (s32)lo + 1 > pb + 1 ? pb + 1 : pb - (s32)lo + 1;
+            s32 run = -1; u32 run_c = 0;
+            for (s32 y = ya; y <= yb; ++y) {
+                const int seam_row = y == top || y == pb + 1;
+                near_px[n][y - top] = 1;
+                if (core && !seam_row) {                            // the ruler's whole: put back over the line after
+                    if (run >= 0) { paint_col(cv, x, run, y - run, run_c); run = -1; }
+                    continue;
+                }
+                if (seam_row) keep_px[n][y - top] = canvas_at(cv, x, y);
+                const u32 g = seam_row ? C_SEAM : (y >= y0 && y < y1) ? wave : (shaded || y <= split) ? C_SHADE : C_LIGHT;
+                if (run >= 0 && g != run_c) { paint_col(cv, x, run, y - run, run_c); run = -1; }
+                if (run < 0) { run = y; run_c = g; }
+            }
+            if (run >= 0) paint_col(cv, x, run, yb + 1 - run, run_c);
+            continue;
+            if (run >= 0) paint_col(cv, x, run, pb + 2 - run, run_c);
+        }
+        // the rulers' heads (the picture's rects over the panel's first row, and the right panel's last) where a line
+        // ends under them: kept, to lay over the line after, as TE's picture lies over its line
+        enum { HEADS = 32 };
+        s32 hx[HEADS], hy[HEADS]; u32 hp[HEADS]; int hn = 0;
+        for (int k = 0; k < 2; ++k) {
+            if (k == 0 ? !att : !rel) continue;
+            const s32 xt = k == 0 ? xi + len : xo - len;                       // the line's end at the top row
+            const s32 xb = k == 0 ? xi : xo;                                   // and at the bottom
+            for (int e = 0; e < 2; ++e) {
+                const s32 y = e == 0 ? top : pb;
+                if (e == 1 && !(ch || mono)) continue;                         // the left panel's last row has no head
+                const s32 xm = (e == 0 ? xt : xb) >> 10;
+                for (s32 x = xm - 3; x <= xm + 3 && hn < HEADS; ++x) {
+                    if (x < (s32)PX0 || x > 476) continue;
+                    int on_rul = 0;
+                    for (int n = 0; n < nc; ++n) if (rul_x[n] == x) on_rul = 1;
+                    if (on_rul) continue;                                       // the rulers' columns are made again below
+                    const u32 p = canvas_at(cv, x, y);
+                    if (p != C_RIN && p != C_ROUT) continue;                    // only the heads' whole pixels
+                    hx[hn] = x; hy[hn] = y; hp[hn] = p; ++hn;
+                }
+            }
+        }
+        if (att) te_line(xi, b1024, xi + len, t1024);
+        if (rel) te_line(xo - len, t1024, xo, b1024);
+        for (int k = 0; k < hn; ++k) paint_col(cv, hx[k], hy[k], 1, hp[k]);
+        for (int n = 0; n < nc; ++n) {
+            const int x = rul_x[n];
+            const u32 over = rul_over[n];
+            const u32 base = rul_p0[ch][n];                   // the ruler over the light (or the grey outside the key)
+            const int shaded = out_of_key(x);
+            s32 run = -1; u32 run_c = 0;
+            for (s32 y = top; y <= pb + 1; ++y) {
+                const int near = near_px[n][y - top];
+                u32 out = 0;
+                if (near) {
+                    const u32 now = canvas_at(cv, x, y);
+                    const int seam = y == top || y == pb + 1;
+                    const u32 was = keep_px[n][y - top];
+                    const u32 pic = seam ? was : base, bg = seam ? C_SEAM : shaded ? C_SHADE : C_LIGHT;
+                    out = pic == over ? over : pic == bg ? now : recompose(pic, bg, over, now);
+                }
+                if (run >= 0 && (!near || out != run_c)) { paint_col(cv, x, run, y - run, run_c); run = -1; }
+                if (near && run < 0) { run = y; run_c = out; }
+            }
+            if (run >= 0) paint_col(cv, x, run, pb + 2 - run, run_c);
+        }
+    }
+}
+
+static void paint_panels(void* cv, u32 shift) {
+    const int rin0 = (view.xin >> 10) - 1, rout0 = (view.xout >> 10) - 1;   // the rulers' columns (x - 1 .. x + 1)
+    const u32 mono = !an->stereo;
+    if (mono) {
+        // one panel: the rows between the picture's two panels (and their round corners there) as a row of the panel
+        // with no corner, the rulers and the grey in it
+        for (int x = (int)PX0; x <= 477; ++x) {
+            const int edge = x < 9 || x > 470;
+            const u32 p = canvas_at(cv, x, 100);
+            paint_col(cv, x, edge ? 120 : 126, edge ? 16 : 5, p);
+        }
+    }
+    // TE's panels end at x 476: the picture's panels' last column is black on its page
+    paint_col(cv, 477, LTOP, RBOT + 1 - LTOP, C_SEAM);
+    const int ri = (int)view.ri_on, ro = (int)view.ro_on;   // the rulers shown (version 12: as TE shows them)
+    rulers_read(cv, mono);
+    for (u32 c = 0; c < (u32)TW; ++c) {
+        const int x = (int)PX0 + (int)c;
+        const int on_in = ri && x >= rin0 && x <= rin0 + 2, on_out = ro && x >= rout0 && x <= rout0 + 2;
+        const int shaded = out_of_key(x);
+        const int under = x <= 18 || x >= 471 || on_in || on_out;   // the letters, round corners and rulers lie over the wave
+        const u32 over = on_in ? C_RIN : on_out ? C_ROUT : C_SEAM;
+        // version 12: within a ruler's head (its rects from x - 10 to x + 10 of its middle, as the picture draws them)
+        const int view_heads = (ri && x >= (view.xin >> 10) - 11 && x <= (view.xin >> 10) + 11) || (ro && x >= (view.xout >> 10) - 11 && x <= (view.xout >> 10) + 11);
+        for (u32 ch = 0; ch < (mono ? 1u : 2u); ++ch) {
+            const int top = ch ? RTOP : LTOP;
+            const int y0 = top + col_top[ch][c], y1 = top + col_bot[ch][c] + 1;
+            const u32 colour = col_top[ch][c] == col_bot[ch][c] && shaded ? C_DIM_SHADE : C_WAVE;   // TE: a flat column, one row
+            const u32 bg = shaded ? C_SHADE : C_LIGHT;
+            if (on_in || on_out) {
+                // a ruler's column is alike from the panel's second row down (the picture has no wave): read once
+                if (y0 == top) {                             // version 12: the panel's first row: the ruler over the black seam
+                    const u32 pt = canvas_at(cv, x, top);
+                    paint_col(cv, x, top, 1, pt == over ? over : pt == C_SEAM ? colour : recompose(pt, C_SEAM, over, colour));
+                }
+                const int r0 = y0 > top ? y0 : top + 1;
+                if (y1 > r0) {
+                    const u32 p0 = canvas_at(cv, x, top + 1);
+                    if (p0 != over) paint_col(cv, x, r0, y1 - r0, ruler_over(x, ch, bg, over, colour));
+                }
+            }
+            else if (under) {
+                // the letters (and mono's mark) and the round corners lie in the panel's top 19 rows and bottom 4:
+                // only there is the canvas read
+                const int pb = top + (mono ? 175 : 85), a = top + 19, b = pb - 4;
+                if (y0 < a) bar_under(cv, x, y0, y1 < a ? y1 : a, colour, bg, over, top);
+                const int m0 = y0 > a ? y0 : a, m1 = y1 < b ? y1 : b;
+                if (m1 > m0) paint_col(cv, x, m0, m1 - m0, colour);
+                if (y1 > b) bar_under(cv, x, y0 > b ? y0 : b, y1, colour, bg, over, top);
+            }
+            else if (y1 > y0) {
+                // version 12: the rulers' heads stay over the wave in the panel's first row (and the right panel's last)
+                const int pb = top + (mono ? 175 : 85);
+                const int h0 = y0 == top && view_heads ? top + 1 : y0, h1 = y1 > pb && (ch || mono) && view_heads ? pb : y1;
+                if (h0 != y0) head_over(cv, x, top, C_SEAM, colour);
+                if (h1 > h0) paint_col(cv, x, h0, h1 - h0, colour);
+                if (h1 != y1) head_over(cv, x, pb, bg, colour);
+            }
+            // version 12: TE's panel is square under its corner masks: at x 3 the picture's round corner reaches the
+            // 4th and 5th rows from either end, where TE has its plain ground (or the wave)
+            if (x == (int)PX0 && !shaded) {
+                const int pb = top + (mono ? 175 : 85);
+                const int rows[4] = { top + 4, top + 5, pb - 4, pb - 3 };
+                for (int k = 0; k < 4; ++k) paint_col(cv, x, rows[k], 1, rows[k] >= y0 && rows[k] < y1 ? colour : bg);
+            }
+        }
+    }
+    paint_fade(cv, mono);                                // version 12: TE's attack (or release) shade
+    if (shift) paint_fade_line(cv, mono);                // and its line, while shift is held
+    // the round corners: TE's corner masks over its square panels (not the picture's round panels under them); each
+    // mask's cover of a pixel in 256ths, read off TE's page in the emulator (over its two grounds, the same cover)
+    static const u8 TL[2][3][5] = { { { 222, 222, 168, 80, 23 }, { 248, 120, 0, 0, 0 }, { 145, 0, 0, 0, 0 } },     // L's (and mono's)
+                                    { { 255, 239, 159, 72, 16 }, { 233, 80, 0, 0, 0 }, { 110, 0, 0, 0, 0 } } };    // R's
+    static const u8 BL[3][5] = { { 255, 248, 168, 88, 23 }, { 240, 88, 0, 0, 0 }, { 110, 0, 0, 0, 0 } };          // rows 0, -1, -2
+    static const u8 TR[3][5] = { { 0, 88, 176, 248, 254 }, { 0, 0, 0, 105, 248 }, { 0, 0, 0, 0, 145 } };          // x 472..476
+    static const u8 BR[3][5] = { { 40, 95, 183, 248, 254 }, { 0, 0, 0, 120, 248 }, { 0, 0, 0, 0, 151 } };
+    for (u32 pn = 0; pn < (mono ? 1u : 2u); ++pn) {
+        const int top = pn ? RTOP : LTOP, bot = mono ? RBOT : pn ? RBOT : LBOT;
+        for (int r = 0; r < 3; ++r)
+            for (int i = 0; i < 5; ++i)
+                for (int k = 0; k < 4; ++k) {                // top left, bottom left, top right, bottom right
+                    const u32 a = k == 0 ? TL[pn][r][i] : k == 1 ? BL[r][i] : k == 2 ? TR[r][i] : BR[r][i];
+                    if (!a) continue;
+                    const int x = k < 2 ? 3 + i : 472 + i, y = (k & 1) ? bot - r : top + 1 + r;
+                    const u32 c = (u32)(x - (int)PX0), rel = (u32)(y - top);
+                    const int shaded = out_of_key(x);
+                    const int in_bar = rel >= col_top[pn][c] && rel <= col_bot[pn][c];
+                    const int faded = !in_bar && y <= fade_row(c, top, mono ? RBOT : top + 85);   // version 12: the fade's grey
+                    const u32 w = in_bar ? (col_top[pn][c] == col_bot[pn][c] && shaded ? C_DIM_SHADE : C_WAVE) : (shaded || faded) ? C_SHADE : C_LIGHT;
+                    paint_col(cv, x, y, 1, recompose_cover(w, a));
+                }
     }
 }
 
@@ -1086,10 +1622,18 @@ static void shade(u32 g, s32 x0_1024, s32 x1_1024) {
     show(g, 1);
 }
 
-static void place_shade() {
-    const s32 left = 2560, right = 477 * 1024 + 512;
-    shade(G_S0, left, view.xin); shade(G_S2, left, view.xin);
-    shade(G_S1, view.xout, right); shade(G_S3, view.xout, right);
+static void place_shade(const View& view) {
+    const s32 left = 3 * 1024, right = 477 * 1024;      // version 11: TE's grey covers x 3 .. 476
+    if (st.chop) {                                       // the CHOP view (drumchop's own): to the rulers' middles
+        shade(G_S0, left, view.xin); shade(G_S2, left, view.xin);
+        shade(G_S1, view.xout, right); shade(G_S3, view.xout, right);
+        return;
+    }
+    // version 12: whole columns, as TE's renderer greys them (no part of a column: the in ruler's right edge lay over
+    // a light ground where TE has grey, one step of blue)
+    const s32 l1 = (3 + view.cl) * 1024, r0 = (3 + view.cr) * 1024;
+    shade(G_S0, left, l1); shade(G_S2, left, l1);
+    shade(G_S1, r0, right); shade(G_S3, r0, right);
 }
 
 static void paint_seams(void* cv) {
@@ -1112,15 +1656,21 @@ static void paint_seams(void* cv) {
 }
 
 static void paint_overview(void* cv, u32 kin, u32 kout) {
-    const u32 cap = cap_of(an->stereo);
-    int bx0 = (int)OVX + (int)udiv((kin >> 4) * (u32)OVW, cap >> 4);
-    int bx1 = (int)OVX + (int)udiv((kout >> 4) * (u32)OVW, cap >> 4);
-    if (bx1 < bx0 + 2) bx1 = bx0 + 2;
-    op1f_paint_box(cv, bx0, BOX_TOP, bx1 - bx0, BOX_BOT - BOX_TOP, C_LIGHT);
+    // the key's box (x from the capacity's 264 parts), then TE's strip: light bars outside it, dark inside, a flat
+    // column one dim row outside the box
+    // version 12: the box is TE's range of the whole sample's view in 1024ths, s = trunc(in x 1024.f) (the in and out
+    // as the page's floats), whole columns c with 264 s_in <= 1024 c < 264 s_out (drumchop 11 placed it by frames: a
+    // column off on the mono kit)
+    (void)kin; (void)kout;
+    const fl si = te_norm(view.wi), so0 = te_norm(view.wo);
+    const s32 qi = fl_trunc(fl_mul(si, 0x44800000u)), qo = fl_trunc(fl_mul(fl_lt(si, so0) ? so0 : si, 0x44800000u));
+    const int bx0 = (int)OVX + (qi <= 0 ? 0 : (264 * qi + 1023) >> 10), bx1 = (int)OVX + (qo <= 0 ? 0 : (264 * qo + 1023) >> 10);
+    if (bx1 > bx0) op1f_paint_box(cv, bx0, BOX_TOP, bx1 - bx0, BOX_BOT - BOX_TOP, C_LIGHT);
     for (u32 c = 0; c < (u32)OVW; ++c) {
         const int x = (int)OVX + (int)c;
         const int inbox = x >= bx0 && x < bx1;
-        if (ov_bot[c] > ov_top[c]) op1f_paint_box(cv, x, ov_top[c], 1, ov_bot[c] - ov_top[c], inbox ? C_WAVE : C_LIGHT);
+        const u32 colour = inbox ? C_WAVE : ov_top[c] == ov_bot[c] ? C_DIM_STRIP : C_LIGHT;
+        paint_col(cv, x, ov_top[c], ov_bot[c] + 1 - ov_top[c], colour);
     }
 }
 
@@ -1131,7 +1681,7 @@ static void set_texts(const u32* r, u32 key, u32 shift) {
     {
         char* p = put_s(b, NAME[key % 12u]);
         put_u(p, key < 7u ? 2u : key < 19u ? 3u : 4u);
-        text("tn", b, OP1F_LEFT);
+        text("tn", b, OP1F_CENTRE);                       // version 12: TE makes its note label centred
     }
     if (!shift) {
         const s32 semis = (s32)r[R_PITCH] >> 25;
@@ -1145,10 +1695,24 @@ static void set_texts(const u32* r, u32 key, u32 shift) {
             *p = 0;
         }
         text("tp", b, OP1F_LEFT);
+        // version 11: with two decimals TE's page moves the note and the pitch 16 px left
+        static s32 tp_at = 0;
+        static void* tp_node;
+        static void* tp_doc;
+        const s32 want = st.fine ? -16 * 1024 : 0;
+        if (doc != tp_doc || !tp_node) { tp_doc = doc; tp_node = doc ? op1f_text_node(doc, "tp") : 0; tp_at = 0; }   // a page made again
+        if (tp_node && node[G_PI] && want != tp_at) { move_x(node[G_PI], want); move_x(tp_node, want); tp_at = want; }
     } else {
-        put_u(b, (u32)mulhi(r[R_ATTACK] & 0x7fffffffu, 200u));   // 0..99
-        text("tf", b, OP1F_LEFT);
-        put_signed(b, db_of_gain(r[R_GAIN]));
+        // version 12: TE's header makes one label of its 'fade' group, "attack N" ("release N", "att+rel N" by the fade
+        // mode, the direction word's two low bits: shift and the grey click), laid out by the unit as it lays TE's
+        // out; the picture's number place stays empty
+        const u32 fade = r[R_DIR] & 3u;
+        char* p = put_s(b, fade == 1u ? "release " : fade == 2u ? "att+rel " : "attack ");
+        put_u(p, te_percent(r[R_ATTACK]));
+        text("fa", b, OP1F_LEFT);
+        text("tf", "", OP1F_LEFT);
+        const s32 db = te_db(r[R_GAIN]);
+        if (db == -1000) put_s(b, "-inf"); else put_signed(b, db);
         text("tg", b, OP1F_LEFT);
     }
 }
@@ -1189,13 +1753,55 @@ static void dress(u32 shift, u32 chop, u32 key, const u32* r, u32 msg) {
     show(G_CL, stereo && !ab); show(G_CR, stereo && !ab);
     show(G_CA, stereo && ab); show(G_CB, stereo && ab);
     show(G_CM, !stereo);
+    show(G_PCM, stereo);                              // version 11: a mono sound's one panel, as TE's
+    show(G_OV, 0);                                    // version 11: TE's strip has no middle line of the picture's
     // drumchop's mark: TE's level bars beside the strip, so the KEY view is told from the stock drum sampler's page at a
     // glance; it gives way to a message and to the fine pitch (the blue click), which reach its place (the CHOP view's
     // header is drumchop's own: no mark there)
     show(G_IC, key_view && !msg && !(!shift && st.fine));
-    show(G_RI, st.state != S_READY || view.zoom != 2u);
-    show(G_RU, st.state != S_READY || view.zoom != 1u);
+    // version 12: a ruler shows where TE shows it: its point inside the view (a zoom on a key shorter than the view
+    // shows both, as TE's page does)
+    const View& vn = next_pending ? view_next : view;   // version 12: what the picture will show
+    show(G_RI, st.state != S_READY || vn.ri_on);
+    show(G_RU, st.state != S_READY || vn.ro_on);
     st.logs |= 0x80000000u;                           // from here on show() skips what is already so
+}
+
+// ---------------------------------------------------------------- TE's frame time (version 12)
+// The milliseconds TE's render loop hands its page's draw (the loop at 0x8fc26628, OS 1.7.3+0): the cycle counter's
+// stamp it keeps at 0x0802feec (64 bits) at each turn, the cycles since the stamp before x 1024 over its clock's word
+// (0x8491bd38, or the 64-bit 0x848d2584 while that reads -1), cut. drumchop's frame runs once a turn of that loop, so it
+// takes the same difference of the same stamps. The ease into a zoom runs on it (te_ease). The base's milliseconds
+// when the stamp is not readable (the host's checks).
+static const u32 TE_STAMP = 0x0802feecu, TE_CLOCK = 0x8491bd38u, TE_CLOCK_64 = 0x848d2584u;
+static u32 dt_lo, dt_hi, dt_ms, dt_have;
+// (nh:nl) / d, d not 0 and nh below d (a quotient of 32 bits)
+static u32 udiv64(u32 nh, u32 nl, u32 d) {
+    u32 q = 0, r = nh;
+    for (u32 bit = 0x80000000u; bit != 0u; bit >>= 1) {
+        const u32 top = r >> 31;
+        r = (r << 1) | ((nl & bit) ? 1u : 0u);
+        if (top || r >= d) { r -= d; q |= bit; }
+    }
+    return q;
+}
+// The stamps of this frame and the frame before, taken at every frame; the division only when a zoom eases
+static u32 st_lo, st_hi, st_ms, st_have;
+static void te_stamp_take(u32 ms) {
+    dt_lo = st_lo; dt_hi = st_hi; dt_ms = st_ms; dt_have = st_have;
+    st_lo = peek32(TE_STAMP); st_hi = peek32(TE_STAMP + 4u); st_ms = ms; st_have = 1;
+}
+static u32 te_frame_ms() {
+    const u32 lo = st_lo, hi = st_hi, ms = st_ms;
+    u32 r = ms - dt_ms;
+    if (dt_have && (lo != dt_lo || hi != dt_hi)) {
+        const u32 dl = lo - dt_lo, dh = hi - dt_hi - (lo < dt_lo ? 1u : 0u);
+        const u32 nh = (dh << 10) | (dl >> 22), nl = dl << 10;
+        const u32 w = peek32(TE_CLOCK);
+        const u32 d = w != 0xffffffffu ? w : peek32(TE_CLOCK_64 + 4u) == 0u ? peek32(TE_CLOCK_64) : 0u;
+        if (d != 0u && !(d >> 31) && nh < d && !(dh >> 31)) r = udiv64(nh, nl, d);
+    }
+    return r;
 }
 
 // ---------------------------------------------------------------- the frame
@@ -1348,22 +1954,54 @@ static void watch_drop(u32 ms) {
 }
 
 // Shift and the orange click in the KEY view: the struck key's in and out moved to the nearest zero crossings.
+// Version 15: shift and the orange held, every key of the kit.
+static void snap_one(const Smp& w, u32 k, u32 st_, int all) {
+    const u32 at = rec_at(st.slot, k);
+    const u32 s0 = frame_of_q31(peek32(at + 4u * (u32)R_START), st_), e0 = frame_of_q31(peek32(at + 4u * (u32)R_END), st_);
+    const u32 s1 = nearest_zero(w, s0 < w.frames ? s0 : w.frames - 1u), e1 = nearest_zero(w, e0 < w.frames ? e0 : w.frames - 1u);
+    write_points(st.slot, k, q31_of_frame(s1, st_), q31_of_frame(e1 > s1 ? e1 : s1 + 1u, st_));
+    if (!all) op1f_log(3, LOG_FILE, 51, "drumchop: key %u of drum %u snapped: %u-%u to %u-%u", k + 1u, st.slot + 1u, s0, e0, s1, e1);
+}
+
 static void snap_key(u32 ms) {
-    const u32 a = snap_asked;
-    if (a == st.snap_seen) return;
-    st.snap_seen = a;
+    if (orange_down && !orange_fired && !orange_turned && ms - orange_ms >= (u32)HOLD_MS && !view_chop) {
+        orange_fired = 1; orange_eat = 1; snap_all_asked = snap_all_asked + 1u;
+    }
+    const u32 a = snap_asked, b = snap_all_asked;
+    if (a == st.snap_seen && b == st.snap_all_seen) return;
+    const int all = b != st.snap_all_seen;
+    st.snap_seen = a; st.snap_all_seen = b;
     if (st.state != S_READY || where.frames != st.analysed || where.stereo != an->stereo) return;
-    const u32 at = rec_at(st.slot, st.key);
     const u32 st_ = an->stereo;
     Smp w = where;                                  // the sample to its end
     w.frames = an->frames;
-    const u32 s0 = frame_of_q31(peek32(at + 4u * (u32)R_START), st_), e0 = frame_of_q31(peek32(at + 4u * (u32)R_END), st_);
-    const u32 s1 = nearest_zero(w, s0 < w.frames ? s0 : w.frames - 1u), e1 = nearest_zero(w, e0 < w.frames ? e0 : w.frames - 1u);
     take_undo(st.slot);
-    write_points(st.slot, st.key, q31_of_frame(s1, st_), q31_of_frame(e1 > s1 ? e1 : s1 + 1u, st_));
+    if (all) { for (u32 k = 0; k < (u32)KEYS; ++k) snap_one(w, k, st_, 1); }
+    else snap_one(w, st.key, st_, 0);
     keep_pending = 1;
-    say(MS_SNAPPED, ms);
-    op1f_log(3, LOG_FILE, 51, "drumchop: key %u of drum %u snapped: %u-%u to %u-%u", st.key + 1u, st.slot + 1u, s0, e0, s1, e1);
+    say(all ? MS_SNAP_ALL : MS_SNAPPED, ms);
+    if (all) op1f_log(3, LOG_FILE, 58, "drumchop: every key of drum %u snapped to zero crossings", st.slot + 1u);
+}
+
+// The blue knob held: the shown key's pitch word (semitones and fine) written into every key of the kit, and kept.
+static void pitch_all(u32 ms) {
+    // an up the page never heard: the keyboard's map (once trusted) says the knob is no longer pressed (key 61: bit 29
+    // of the map's second word)
+    const u32 b61 = peek32(KEY_MAP_HI) & (1u << 29);
+    if (blue_down && b61) blue_in_map = 1;
+    if (blue_down && blue_in_map && map_live && !b61) blue_down = 0;
+    if (blue_down && !blue_fired && !blue_turned && ms - blue_ms >= (u32)HOLD_MS && !view_chop) {
+        blue_fired = 1; blue_eat = 1; pitch_all_asked = pitch_all_asked + 1u;
+    }
+    const u32 a = pitch_all_asked;
+    if (a == st.pitch_all_seen) return;
+    st.pitch_all_seen = a;
+    const u32 p = peek32(rec_at(st.slot, st.key) + 4u * (u32)R_PITCH);
+    for (u32 k = 0; k < (u32)KEYS; ++k) poke32(rec_at(st.slot, k) + 4u * (u32)R_PITCH, p);
+    keep_pending = 1;
+    ++st.version;
+    say(MS_PITCH_ALL, ms);
+    op1f_log(3, LOG_FILE, 54, "drumchop: key %u's pitch %08x set on all keys of drum %u", st.key + 1u, p, st.slot + 1u);
 }
 
 static void copy_paste(u32 ms) {
@@ -1394,7 +2032,7 @@ static void copy_paste(u32 ms) {
         }
         write_points(st.slot, k, s0, e0);
         for (u32 i = 0; i < (u32)REC_WORDS; ++i) if (i != (u32)R_START && i != (u32)R_END) poke32(at + 4u * i, st.clip[i]);
-        if (pm_slot1 == st.slot + 1u) { pm_state[k] = PM_HAND; pm_mark[k] = st.clip[R_MODE]; }   // the pasted mode is the owner's
+        if (pm_slot1 == st.slot + 1u) { pm_state[k] = PM_HAND; pm_mark[k] = st.clip[R_MODE]; pm_keys = 0; }   // the pasted mode is the owner's
         keep_pending = 1;
         say(MS_PASTED, ms);
         op1f_log(3, LOG_FILE, 50, "drumchop: key %u of drum %u pasted", k + 1u, st.slot + 1u);
@@ -1459,6 +2097,36 @@ static void ride_frame(const Op1fFrame* now) {
     }
 }
 
+// The page's picture, its parts, and its labels (each made by its first text, with its alignment for good: the note
+// centred, the play mode's KEEP right, the rest from the left), once
+static COLD void make_doc() {
+    doc_tried = 1;
+    doc = op1f_picture(CARD, "drumchop.svg");
+    if (doc) for (u32 g = 0; g < (u32)G_COUNT; ++g) node[g] = op1f_node(doc, GROUP[g]);
+    if (doc) { needle_pan = op1f_node(doc, "pm"); needle_ab = op1f_node(doc, "an"); }
+    op1f_log(3, LOG_FILE, 3, "drumchop: the page's picture %s", doc ? "made on the unit from its own drum2.svg" : "not made: the blank page");
+    if (!doc) return;
+    static const char* const LEFT[] = { "tp", "fa", "tf", "tg", "ms", "c1", "c2", "c3" };
+    text("tn", "", OP1F_CENTRE);
+    for (u32 i = 0; i < sizeof LEFT / sizeof LEFT[0]; ++i) text(LEFT[i], "", OP1F_LEFT);
+    text("k4", "", OP1F_RIGHT);
+    // version 15: the KEY view's parts alone from the start (the picture as made shows every part of both views and
+    // the unit draws it so at the page's first frame, before any change of that frame reaches the screen: the owner's
+    // unit, every start on the drum page, parts over each other for a few moments)
+    static const u32 ZERO_REC[REC_WORDS] = {};
+    dress(0, 0, 0, ZERO_REC, 0);
+}
+
+// version 12: the view set into the picture at a frame before is this frame's: its columns made, painted from now
+static void take_next() {
+    view = view_next; next_pending = 0;
+    if (next_build == 1u) {
+        if (cols_version != st.sig) ov_forget();      // another sample: its overview worked out anew
+        cols_gain = next_gain; build_columns(where); cols_version = st.sig;
+    } else if (next_gain != cols_gain) { cols_gain = next_gain; rows_of_values(); }
+    ++st.version;                                     // both pictures painted again with it
+}
+
 extern "C" void drumchop_frame(const Op1fFrame* now) OP1F_NAMED("drumchop_frame");
 extern "C" void drumchop_frame(const Op1fFrame* now) {
     if (now->bytes < 40u) return;
@@ -1507,23 +2175,38 @@ extern "C" void drumchop_frame(const Op1fFrame* now) {
             }
         }
     }
+    // version 10 (its soak's dc10-soak-s2, 558.7 s): the same kit picked again in the list after a keep (no keep owed, so
+    // the watch above was off) rewrote the 24 keys and their modes as the kit has them, and drumchop still counted them as
+    // the modes it set (a later chop then took the kit's modes for its own). The keys of the slot whose modes drumchop
+    // owns are watched at every frame: rewritten while the page is away or the list is over it, those modes are forgotten.
+    if (pm_slot1) {
+        const u32 ps = pm_slot1 - 1u;
+        u32 ph = 0x9e3779b9u;
+        for (u32 k = 0; k < (u32)KEYS; ++k) for (u32 i = 1; i <= 3u; ++i) ph = (ph << 7 | ph >> 25) ^ peek32(rec_at(ps, k) + 4u * i);
+        if (ph == 0u) ph = 1u;
+        if (drum_page_up() && now->page == CARD && now->screen != (u32)SCREEN_DRUM_LIST) pm_keys = ph;
+        else if (pm_keys && ph != pm_keys) {
+            pm_forget();
+            op1f_log(3, LOG_FILE, 93, "drumchop: drum %u's keys rewritten while the page was away (a kit picked): the play modes drumchop set forgotten", ps + 1u);
+        }
+    }
     const int up = drum_page_up() && now->page == CARD;
     if (!up) {
+        // version 12: the page's picture and its labels made at the first frame after the start, not when the page first
+        // comes up (about 9 M cycles, 23 ms, which made the page's first frame the longest of its first second)
+        if (!doc_tried) make_doc();
         if (st.was_up) { st.was_up = 0; if (st.chop) leave_chop(0, ms); }
+        blue_down = 0; st.pitch_all_seen = pitch_all_asked;   // version 14: no hold carried over the page's absence
+        orange_down = 0; st.snap_all_seen = snap_all_asked; st.drum_cancel_seen = drum_cancel;
         if (st.drop_job) watch_drop(ms);
         if (st.tail_end && an) { Smp w; const u32 why = locate(w, st.tail_slot); clear_tail(w, why); }
         return;
     }
-    if (!doc_tried) {
-        doc_tried = 1;
-        doc = op1f_picture(CARD, "drumchop.svg");
-        if (doc) for (u32 g = 0; g < (u32)G_COUNT; ++g) node[g] = op1f_node(doc, GROUP[g]);
-        if (doc) { needle_pan = op1f_node(doc, "pm"); needle_ab = op1f_node(doc, "an"); }
-        op1f_log(3, LOG_FILE, 3, "drumchop: the page's picture %s", doc ? "made on the unit from its own drum2.svg" : "not made: the blank page");
-    }
+    if (!doc_tried) make_doc();
     if (doc && !st.stood) st.stood = (u32)op1f_page_stand_in(CARD, ASK_ENGINE, doc);
     const u32 slot = shown_where - (u32)OP1F_PLACE_DRUM;
-    if (!st.was_up || slot != st.slot) { st.was_up = 1; on_page(slot, ms); }
+    fresh_up = !st.was_up || slot != st.slot;
+    if (fresh_up) { st.was_up = 1; on_page(slot, ms); blue_down = 0; st.pitch_all_seen = pitch_all_asked; orange_down = 0; st.snap_all_seen = snap_all_asked; }
     if (!an) return;
 
     // the sample first (every step below works on this frame's): analysed again when it changes, once it has stayed
@@ -1532,11 +2215,19 @@ extern "C" void drumchop_frame(const Op1fFrame* now) {
     if (st.owed && st.owed_slot != slot) forget_owed();
     if (why != W_OK) {
         forget_owed();
+        blue_down = 0; st.pitch_all_seen = pitch_all_asked;   // version 14: no hold kept for a sample not there
+        orange_down = 0; st.snap_all_seen = snap_all_asked;
         st.autochop = 0;                              // a drop too short to chop (or gone): no chop later on another sample
         if (st.state != S_REFUSED || st.why != why) { st.state = S_REFUSED; st.why = why; ++st.version;
             op1f_log(2, LOG_FILE, 31, "drumchop: drum %u has no sample to show: %u", slot + 1u, why); }
     } else {
         const u32 sig = signature(where);
+        // version 11: another drum sound's sample (already loaded) is drawn at once; a sample changed on the sound shown
+        // (a kit loading, a drop rendering, over many frames) is drawn once it has settled (its 0.3 s), as TE's page
+        // keeps its picture until then (a wave made again while it was written cost up to 67 ms a frame in the soak)
+        static u32 prev_slot = 0xffffffffu;
+        sig_switched = slot != prev_slot;
+        prev_slot = slot;
         // the sample changed under a settled drop of drumchop's with no drop of its own under way: TE's own drop rendered
         // over it (the drop key on T2..T4, or shift and drop). Its end is found anew, never taken from the old drop
         // version 6: only when `sig` is this sound's: another drum sound's page between (its sample's signature in `sig`)
@@ -1546,7 +2237,13 @@ extern "C" void drumchop_frame(const Op1fFrame* now) {
             op1f_log(3, LOG_FILE, 83, "drumchop: drum %u's sample changed with no drop of drumchop's (TE's own drop): its end found anew", slot + 1u);
         }
         if (sig != st.sig || st.state == S_REFUSED || st.state == S_NONE) {
-            if (sig != st.sig || st.state != S_SETTLE) { st.sig = sig; st.sig_slot = slot + 1u; st.state = S_SETTLE; st.settle_at = ms + 300u; st.has_undo = 0; pm_forget(); forget_owed(); }
+            if (sig != st.sig || st.state != S_SETTLE) {
+                st.sig = sig; st.sig_slot = slot + 1u; st.state = S_SETTLE; st.settle_at = ms + 300u; st.has_undo = 0; pm_forget(); forget_owed();
+                // version 11: the KEY view draws the new sample from its memory at once, as TE's page does (the owner,
+                // 2026-12-02: drum sounds switched, the wave "glitches around a bit until it loads")
+                if (an) { an->stereo = where.stereo; an->frames = where.frames; }
+                ++st.version;
+            }
         }
         if (st.state == S_SETTLE && (int)(ms - st.settle_at) >= 0) analyse_begin(where, ms);
         if (st.state == S_ANALYSE) analyse_some(where, ms);
@@ -1559,11 +2256,15 @@ extern "C" void drumchop_frame(const Op1fFrame* now) {
     watch_drop(ms);
     if (st.tail_end) { if (st.tail_slot == slot) clear_tail(where, why); else { Smp w; const u32 y = locate(w, st.tail_slot); clear_tail(w, y); } }
     copy_paste(ms);
-    if (why == W_OK) snap_key(ms);
+    if (why == W_OK) { snap_key(ms); pitch_all(ms); }
     // the views
     if (clicks[3] != st.clicks_seen[3]) {
         st.clicks_seen[3] = clicks[3];
         if (!st.chop) enter_chop(); else leave_chop(0, ms);
+    }
+    if (drum_cancel != st.drum_cancel_seen) {          // version 15: DRUM closes the CHOP view, changing nothing
+        st.drum_cancel_seen = drum_cancel;
+        if (st.chop) leave_chop(0, ms);
     }
     if (clicks_shift[3] != st.clicks_shift_seen[3]) {
         st.clicks_shift_seen[3] = clicks_shift[3];
@@ -1675,12 +2376,54 @@ extern "C" void drumchop_frame(const Op1fFrame* now) {
     const u32 ready = st.state == S_READY;
     // version 6: the KEY view is drawn while the sample is analysed, from what is analysed so far (as TE's page shows a
     // kit at once); the header is the key's, with no message. While a new sample settles (0.3 s) the panels stay empty.
-    const u32 early = !ready && !st.chop && st.state == S_ANALYSE && where.frames == an->frames ? 1u : 0u;
+    // version 11: and while it settles (0.3 s), from the memory, which is the sound's own (no blank panels between)
+    const u32 early = !ready && !st.chop && (st.state == S_ANALYSE || st.state == S_SETTLE) && where.d && where.frames == an->frames ? 1u : 0u;
     const u32 drawn = ready || early;
-    if (early) ++st.version;                           // the columns grow as the analysis goes on
+    // version 11: nothing on the page changes while the analysis goes on (the wave is the memory's, made at once), so the
+    // page is held then: the analysis's frames paint nothing (version 10 painted the page whole at every one of them)
+    static u32 was_early;
+    if (early != was_early) { was_early = early; ++st.version; }
     const u32 waiting = st.state == S_SETTLE || st.state == S_ANALYSE || st.state == S_NONE;
     const u32 msg = st.msg ? st.msg : (!ready ? (st.state == S_REFUSED ? (st.why == W_SHORT ? (u32)MS_SHORT : (u32)MS_NO_SAMPLE)
                                                 : (waiting && !st.chop) ? 0u : (u32)MS_ANALYSING) : 0u);
+
+    // version 12: the view set into the picture at a frame before is this frame's: its columns made, painted from now
+    if (next_pending && now->frame != next_frame) take_next();
+    // version 12: TE's ease into a zoom, at every frame the KEY view is drawn (its time runs on while nothing else
+    // changes): the view it lands on is kept for the next frame, as TE keeps its own
+    static fl ease_a, ease_b, ease_t;
+    static u32 ease_kept;
+    fl key_a = 0, key_b = 0;
+    te_stamp_take(ms);
+    if (drawn && !st.chop) {
+        if (st.zoom) {
+            fl ta, tb;
+            te_view_zoom(st.rec[st.zoom == 1u ? R_START : R_END], cap_of(an->stereo), ta, tb);
+            if (!ease_kept) { ease_a = ta; ease_b = tb; }
+            te_ease(ease_a, ease_b, ta, tb, ease_t, te_frame_ms(), key_a, key_b);
+        } else {
+            // the KEY view's own, worked out again only when the key's in or out changed (its floats cost a few
+            // thousand cycles a frame otherwise)
+            static u32 kv_in = 0xffffffffu, kv_out = 0xffffffffu;
+            static fl kv_a, kv_b;
+            if (st.rec[R_START] != kv_in || st.rec[R_END] != kv_out) {
+                kv_in = st.rec[R_START]; kv_out = st.rec[R_END];
+                te_view_key(kv_in, kv_out, kv_a, kv_b);
+            }
+            key_a = kv_a; key_b = kv_b; ease_t = 0u;
+        }
+        ease_a = key_a; ease_b = key_b; ease_kept = 1;
+        // a new picture only when what is drawn changes: the frames of the view, the rulers' shares (the ease's last
+        // frames move the view by a ulp or two, which TE draws again to the same pixels)
+        if (st.zoom != view.zoom) ++st.version;
+        else if (key_a != view.a || key_b != view.b) {
+            TeSpan sp;
+            te_span(key_a, key_b, cap_of(an->stereo), (u32)TW, sp);
+            const fl si = te_norm(st.rec[R_START]), so0 = te_norm(st.rec[R_END]);
+            if (sp.sf != view.sp.sf || sp.ef != view.sp.ef || sp.step != view.sp.step ||
+                te_share(si, key_a, key_b) != view.si || te_share(fl_lt(si, so0) ? so0 : si, key_a, key_b) != view.so) ++st.version;
+        }
+    } else { ease_kept = 0; ease_t = 0u; }
 
     // the document: groups, texts, rulers (each op1f_ call only where something changed: the base redraws for those)
     static u32 dressed = 0xffffffffu;
@@ -1688,32 +2431,56 @@ extern "C" void drumchop_frame(const Op1fFrame* now) {
         dressed = st.version;
         if (drawn) {
             View v;
-            const u32 frames = an->frames;
+            const u32 frames = an->frames, cap = cap_of(an->stereo);
+            // the rulers stand at the record's points (TE's page does not cut them to the sample); the CHOP view's at
+            // the sample's
             u32 kin = frame_of_q31(st.rec[R_START], an->stereo), kout = frame_of_q31(st.rec[R_END], an->stereo);
-            if (kin > frames) kin = frames;
-            if (kout > frames) kout = frames;
             if (kout < kin) kout = kin;
-            v.zoom = 0;
-            if (st.chop) { v.v0 = 0; v.v1 = frames; }
-            else if (st.zoom) {                          // the unit's zoom on the in or out point: a frame a pixel
-                const u32 p = st.zoom == 1u ? kin : kout;
-                v.v0 = p > 244u ? p - 244u : 0u;
-                v.v1 = v.v0 + (u32)PW;
-                v.zoom = st.zoom;
-            } else {
-                const u32 len = kout - kin, m = len / 10u;
-                v.v0 = kin > m ? kin - m : 0u;               // cut at the start only: TE's page shows past the end
-                v.v1 = kout + m;
-                if (v.v1 <= v.v0 + 32u) v.v1 = v.v0 + 32u;
+            v.zoom = 0; v.a = v.b = 0u; v.ri_on = v.ro_on = 1u; v.si = v.so = 0; v.fa0 = v.fa1 = v.fr0 = v.fr1 = 0; v.line_k = 0; v.fade = 3u; v.cl = 0; v.cr = TW;
+            if (st.chop) {                               // drumchop's own view: the whole sample, in TE's columns
+                if (kin > frames) kin = frames;
+                if (kout > frames) kout = frames;
+                v.sp.sf = 0; v.sp.ef = (s32)frames; v.sp.sff = 0u;
+                v.sp.step = fl_div(fl_of_int((s32)frames), fl_of_int((s32)TW));
+            } else {                                     // version 11: TE's own view, in its float arithmetic
+                const fl a = key_a, b = key_b;            // version 12: the eased view (above)
+                v.zoom = st.zoom; v.a = a; v.b = b;
+                te_span(a, b, cap, (u32)TW, v.sp);
+                // the rulers where TE puts them: its own move of the ruler, the share of the view in 1024ths; each
+                // shown while its share lies in 0..1024 (version 12, as TE's page)
+                const fl si = te_norm(st.rec[R_START]), so0 = te_norm(st.rec[R_END]);
+                const s32 ki = te_share(si, a, b), ko = te_share(fl_lt(si, so0) ? so0 : si, a, b);
+                v.xin = te_ruler_of(ki) + 2560; v.xout = te_ruler_of(ko) + 2560;
+                v.ri_on = ki >= 0 && ki <= 1024 ? 1u : 0u; v.ro_on = ko >= 0 && ko <= 1024 ? 1u : 0u;
+                // version 12: the attack's (or release's) shade and line, as TE's page draws them (fade_ranges)
+                v.si = ki; v.so = ko; v.fade = st.rec[R_DIR] & 3u;
+                fade_ranges(ki, ko, fl_trunc(fl_mul(te_norm(st.rec[R_ATTACK]), 0x44800000u)), v.fade, v.fa0, v.fa1, v.fr0, v.fr1);
+                v.line_k = fl_trunc(fl_mul(te_norm(st.rec[R_ATTACK]), 0x43cccccdu));
+                // version 12: TE's grey outside the key is whole columns: column c before the in where 1024 c < 474 i, after
+                // the out where 1024 c >= 474 o (its renderer's ranges), never a part of a column
+                v.cl = ki <= 0 ? 0 : clampi((474 * ki + 1023) >> 10, 0, TW);
+                v.cr = ko <= 0 ? 0 : clampi((474 * ko + 1023) >> 10, 0, TW);
             }
-            v.kin = kin; v.kout = kout;
-            v.xin = x_of(v, kin); v.xout = x_of(v, kout);
-            const int moved = v.v0 != view.v0 || v.v1 != view.v1 || v.zoom != view.zoom;
-            view = v;
-            if (moved || cols_version != st.sig || early) { build_columns(where, ready ? st.analysed : st.analyse_from); cols_version = early ? 0u : st.sig; }
-            move_x(node[G_RI], (s32)view.xin - 2560);
-            move_x(node[G_RU], (s32)view.xout - 2560);
-            place_shade();
+            v.v0 = (u32)v.sp.sf; v.v1 = (u32)v.sp.ef;
+            v.kin = kin; v.kout = kout; v.wi = st.rec[R_START]; v.wo = st.rec[R_END];
+            if (st.chop) { v.xin = x_of(v, kin); v.xout = x_of(v, kout); }
+            const int moved = v.sp.sf != view.sp.sf || v.sp.ef != view.sp.ef || v.sp.step != view.sp.step || v.zoom != view.zoom;
+            // version 10: the KEY view's wave drawn with the key's gain, as TE's page does (the CHOP view: the sample);
+            // version 11: TE's factor, (gain x gain) x 16384 in its float arithmetic, 1024 at 0 dB
+            const u32 gq = st.chop ? 1024u : te_gain_k(st.rec[R_GAIN]);
+            const int need = moved || cols_version != st.sig;
+            const int steady = sig_switched || st.state == S_ANALYSE || st.state == S_READY || !cols_version;
+            if (need && !steady) ++st.version;          // the memory still being written: the picture kept
+            else {
+                // version 12: into the picture now, painted from the next frame (above)
+                if (need || gq != cols_gain || !same_view(v, view)) {
+                    view_next = v; next_pending = 1; next_frame = now->frame; next_gain = gq; next_build = need ? 1u : 0u;
+                    if (fresh_up) take_next();   // version 15: the page's first frame painted whole, not black panels
+                    move_x(node[G_RI], (s32)v.xin - 2560);
+                    move_x(node[G_RU], (s32)v.xout - 2560);
+                    place_shade(v);
+                }
+            }
         }
         dress(shift, st.chop, st.key, st.rec, msg);
         if (msg) text("ms", MSG_WORDS[msg], OP1F_LEFT);
@@ -1731,7 +2498,7 @@ extern "C" void drumchop_frame(const Op1fFrame* now) {
     u32 redraw = 0;
     if (cv && drawn) {
         if (!held) {
-            paint_panels(cv);
+            paint_panels(cv, shift);
             if (st.chop) paint_seams(cv);
             if (!st.chop && !shift && !msg) paint_overview(cv, view.kin, view.kout);
             if (moving) {

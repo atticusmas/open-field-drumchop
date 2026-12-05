@@ -1,5 +1,5 @@
 // drumchop's plain code on a computer (dc_core.h), under the address and undefined-behaviour sanitizers:
-//   OPEN_FIELD=<checkout> sh tests/run_tests.sh
+//   sh drumchop/tests/run_tests.sh
 // Checks: the arithmetic helpers against 64-bit sums, the key records' fractions for every frame both ways, the chop
 // of synthetic loops with known hits (TRANSIENT finds each hit, within a hop, sensitivity orders them), EVEN and
 // BEAT's cuts, the tempo's float, the maps (every key a slice, SHUFFLE a permutation, SORT dark to bright), and the
@@ -298,7 +298,109 @@ static void test_step_same_as_v8() {
     }
 }
 
+
+// version 11: the float arithmetic on bits, against the computer's own single-precision floats (round to nearest even)
+static void test_float() {
+    uint32_t seed = 0x1234567u;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
+    auto anyf = [&]() -> float {                        // a normal float of any size the view meets, either sign
+        const uint32_t e = 100u + rnd() % 60u;           // about 2^-27 .. 2^33
+        return bits_float((rnd() & 0x80000000u) | e << 23 | (rnd() & 0x7fffffu));
+    };
+    for (int i = 0; i < 2000000; ++i) {
+        const float a = anyf(), b = anyf();
+        const uint32_t A = float_bits(a), B = float_bits(b);
+        volatile float m = a * b, d = a / b, s = a + b, t = a - b;
+        CHECK(fl_mul(A, B) == float_bits(m), "mul %08x %08x: %08x, the computer %08x", A, B, fl_mul(A, B), float_bits(m));
+        CHECK(fl_div(A, B) == float_bits(d), "div %08x %08x: %08x, the computer %08x", A, B, fl_div(A, B), float_bits(d));
+        if (s != 0.f) CHECK(fl_add(A, B) == float_bits(s), "add %08x %08x: %08x, the computer %08x", A, B, fl_add(A, B), float_bits(s));
+        else CHECK((fl_add(A, B) & 0x7fffffffu) == 0u, "add to 0");
+        if (t != 0.f) CHECK(fl_sub(A, B) == float_bits(t), "sub %08x %08x", A, B);
+        CHECK(fl_lt(A, B) == (a < b), "lt %08x %08x", A, B);
+        // near each other: the cancelling sums
+        const float c = bits_float(A + (rnd() % 64u) - 32u);
+        volatile float u = a - c;
+        if (u != 0.f) CHECK(fl_sub(A, float_bits(c)) == float_bits(u), "sub near %08x %08x", A, float_bits(c));
+        const int32_t n = (int32_t)(rnd() >> (rnd() % 32u)) * ((rnd() & 1u) ? -1 : 1);
+        volatile float fn = (float)n;
+        CHECK(fl_of_int(n) == float_bits(fn), "of_int %d: %08x, the computer %08x", n, fl_of_int(n), float_bits(fn));
+        const float big = bits_float((rnd() & 0x80000000u) | (100u + rnd() % 57u) << 23 | (rnd() & 0x7fffffu));
+        CHECK(fl_trunc(float_bits(big)) == (int32_t)big, "trunc %08x: %d, the computer %d", float_bits(big), fl_trunc(float_bits(big)), (int32_t)big);
+    }
+    // the page's own numbers, read off TE's page in the emulator (funky, key 5, 2026-12-02)
+    fl a, b;
+    te_view_key(516031552u, 645039440u, a, b);
+    CHECK(a == 0x3e6feb34u && b == 0x3e9cdeb6u, "the KEY view of funky's key 5: %08x %08x, TE's 3e6feb34 3e9cdeb6", a, b);
+    te_view_zoom(516031552u, 882000u, a, b);
+    CHECK(a == 0x3e75c9b1u && b == 0x3e765693u, "the in zoom: %08x %08x, TE's 3e75c9b1 3e765693", a, b);
+    te_view_zoom(645039440u, 882000u, a, b);
+    CHECK(a == 0x3e99a6ddu && b == 0x3e99ed4du, "the out zoom: %08x %08x, TE's 3e99a6dd 3e99ed4d", a, b);
+    // TE's gain factor at its knob's words (the emulator's log of 161 of them; a few here)
+    const uint32_t gw[][2] = { { 0x20000000u, 1024 }, { 0x1f660000u, 0x3d9 }, { 0x07f00000u, 63 }, { 0x1ecc0000u, 0x3b4 } };
+    for (auto& g : gw) CHECK(te_gain_k(g[0]) == g[1], "gain %08x: k %u, TE's %u", g[0], te_gain_k(g[0]), g[1]);
+}
+
+// version 12: TE's header numbers, its zoom's edges and its ease, against the computer's own floats
+static float hf(float x) { volatile float v = x; return v; }
+static float h_norm(uint32_t w) { return hf(hf((float)(int32_t)w / 2147483648.f) / hf(32767.f / 32768.f)); }
+static void test_te12() {
+    int near = 0, bad = 0;
+    for (uint32_t w = 0; w < 0x80000000u; w += 0x2000u) {       // every gain word to a step of 2^13 (262,144 of them)
+        const float g = h_norm(w), x = hf(hf(g * g) * 16.f);
+        int want;
+        if (x == 0.f) want = -1000;
+        else { const float l = hf(hf(std::log10(x)) * 20.f); want = (int)l; if (want < -80) want = -1000; }
+        const int got = te_db(w);
+        if (got != want) {
+            const double exact = 20.0 * std::log10((double)x);
+            if (std::fabs(exact - std::round(exact)) < 2e-5) ++near;      // a hair from a whole dB: TE's float log10 decides
+            else { if (bad < 5) std::printf("   te_db %08x: %d, TE's float %d (%.7f)\n", w, got, want, exact); ++bad; }
+        }
+    }
+    CHECK(bad == 0, "te_db against 20 log10 (16 g^2) in floats: %d differ (%d within 2e-6 dB of a whole dB)", bad, near);
+    CHECK(te_db(0x0f280000u) == -12 && te_db(0x43b40000u) == 13 && te_db(0x20000000u) == 0 && te_db(0u) == -1000,
+          "te_db at TE's readings: %d %d %d %d", te_db(0x0f280000u), te_db(0x43b40000u), te_db(0x20000000u), te_db(0u));
+    bad = 0;
+    for (uint32_t w = 0; w < 0x80000000u; w += 0x1001u) {
+        const int want = (int)hf(h_norm(w) * 100.f);
+        if ((int)te_percent(w) != want) { if (bad < 5) std::printf("   te_percent %08x: %u, %d\n", w, te_percent(w), want); ++bad; }
+    }
+    CHECK(bad == 0, "te_percent against the float x 100: %d differ", bad);
+    // the zoom at the sample's ends: the point held inside [237 / cap, 1 - 237 / cap]
+    const uint32_t ws[] = { 0u, 1000u, 0x00010000u, 0x3fffffffu, 0x7fff0000u, 0x7fffffffu };
+    for (uint32_t cap : { 882000u, 529200u })
+        for (uint32_t w : ws) {
+            fl a, b;
+            te_view_zoom(w, cap, a, b);
+            const float x = hf((float)(int32_t)w / 2147483648.f), half = hf(237.f / (float)cap), top = hf(1.f - half);
+            const float c1 = half < x ? x : half, c = c1 < top ? c1 : top;
+            CHECK(a == float_bits(hf(c - half)) && b == float_bits(hf(half + c)), "zoom %08x cap %u: %08x %08x", w, cap, a, b);
+        }
+    // the ease: 60 frames at 16 ms and at 21 ms, from funky key 5's KEY view to its in zoom, bit for bit
+    for (uint32_t dt : { 16u, 21u, 33u }) {
+        fl ka = 0x3e6feb34u, kb = 0x3e9cdeb6u, ta, tb, t = 0u;
+        te_view_zoom(516031552u, 882000u, ta, tb);
+        float fa = bits_float(ka), fb = bits_float(kb), ft = 0.f;
+        int diff = 0;
+        for (int n = 0; n < 60; ++n) {
+            fl a, b;
+            te_ease(ka, kb, ta, tb, t, dt, a, b);
+            ka = a; kb = b;
+            const float d = hf(ft - 0.5f), u = d < 0.f ? 0.f : d;
+            float k = hf(u + 0.6f); if (!(k < 1.f)) k = 1.f;
+            const float r = hf(1.f - k);
+            const float na = hf(hf(r * fa) + hf(k * bits_float(ta))), nb = hf(hf(fb * r) + hf(bits_float(tb) * k));
+            ft = hf(hf(hf((float)dt / 1024.f) * 2.f) + ft);
+            fa = na; fb = nb;
+            if (a != float_bits(fa) || b != float_bits(fb) || t != float_bits(ft)) ++diff;
+        }
+        CHECK(diff == 0 && ka == ta && kb == tb, "te_ease at %u ms a frame: %d frames differ; lands %08x %08x on %08x %08x", dt, diff, ka, kb, ta, tb);
+    }
+}
+
 int main() {
+    test_te12();
+    test_float();
     test_arith();
     test_q31();
     test_tempo();

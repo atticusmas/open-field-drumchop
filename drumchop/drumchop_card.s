@@ -31,7 +31,7 @@ op1f_card_drumchop_drum_engine:
 .global op1f_card_drumchop
 .type op1f_card_drumchop, STT_OBJECT
 op1f_card_drumchop:
-    .long 0x44524143, 64, 10, 9
+    .long 0x44524143, 64, 10, 15
     .ascii "drumchop"
     .fill 8, 1, 0
     .long drumchop_frame

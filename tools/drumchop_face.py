@@ -41,10 +41,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # tefont.py and svg_bo
 
 OUT_MAKE = Path(os.environ.get('DC_FACE_OUT') or (HERE / 'drumchop.svg.make'))
 OUT_H = Path(os.environ.get('DC_FACE_H_OUT') or (HERE / 'dc_face.h'))
+DISPLAY_USED = [None]
 STOCK = [('drum2.svg', 19581, 'cb30eefc'),                # OS 1.7.3's own drum sampler page: name, bytes, CRC-32
          ('op_font_34.svg', 31151, '060b80b6')]            # and its font, for the icon that marks drumchop's page
 D, F = 0, 1
-DISPLAY_USED = [None]
 
 # drumchop's mark in the header, left of the strip: one of TE's own icons from its font, recoloured and made smaller.
 # The place: right of the widest plain pitch ('-24' ends at x 122) and left of the shift header's dials (x 153); the
@@ -241,7 +241,7 @@ class Page:
         text = self.stock[F]
         leaves = [n for n in pic.walk(node) if not n.children and n.tag in ('path', 'line', 'circle', 'polyline', 'polygon', 'rect', 'ellipse')]
         leaves = [n for n in leaves if 'FFFF00' not in text[n.start:n.end]]
-        from svg_box import bbox                          # TE's glyphs: lines, circles and quarter circles
+        from svg_box import bbox                             # TE's glyphs: lines, circles and quarter circles
         x0, y0, _, _ = bbox(text, [(n.start, n.end) for n in leaves])
         self.a('<g id="%s" transform="matrix(%s,0,0,%s,%s,%s)">' % (gid, fmt3(scale), fmt3(scale), fmt3(x - scale * x0), fmt3(y - scale * y0)))
         for n in leaves:
@@ -357,7 +357,15 @@ def build(stock):
     for i, tid in enumerate(('gate_x5F_rev', 'oneshot_x5F_rev', 'group_x5F_rev', 'loop_x5F_rev')):
         p.own('q%d' % i, D, [c for c in pr.children if c.id == tid][0])
     p.end()
-    p.own('pc', D, pic.find('panelcorners'))
+    # the corners: the panels' between them apart (version 11: a mono sound's page is one panel, as TE's)
+    pc = pic.find('panelcorners')
+    p.group('pc')
+    for c in pc.children:
+        if c.id == 'middlepanelcorners':
+            p.own('pcm', D, c)
+        else:
+            p.part(D, c)
+    p.end()
     rulers = pic.find('rulers')
     p.own('ri', D, [c for c in rulers.children if c.id == 'loopin'][0])
     p.own('ru', D, [c for c in rulers.children if c.id == 'loopout'][0])

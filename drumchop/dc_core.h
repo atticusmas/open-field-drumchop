@@ -65,6 +65,236 @@ static inline u32 q31_of_frame(u32 f, u32 stereo) {
 // The frame a fraction stands for: q * cap / 2^31.
 static inline u32 frame_of_q31(u32 q, u32 stereo) { return mulhi(q & 0x7fffffffu, cap_of(stereo) << 1); }
 
+// ---------------------------------------------------------------- single-precision floats, as bits (version 11)
+// The drum sampler's page works out its view in single-precision floats (the unit has no float unit: its own
+// routines do it, rounding to nearest, ties to even). drumchop draws the same columns only if it gets the very same
+// numbers, so it does that arithmetic here on the bits, in whole numbers: normal numbers and zero only (nothing the
+// page's view meets is smaller, larger, infinite or not a number). The host checks hold every operation against the
+// computer's own floats.
+typedef u32 fl;
+enum : u32 { FL_ONE = 0x3f800000u, FL_TENTH = 0x3dcccccdu, FL_HI = 0x3f7ffe00u /* 32767 / 32768 */ };
+
+static inline u32 fl_msb(u32 x) {                        // x not 0; no library call: a binary search
+    u32 p = 0;
+    if (x >> 16) { x >>= 16; p += 16; }
+    if (x >> 8) { x >>= 8; p += 8; }
+    if (x >> 4) { x >>= 4; p += 4; }
+    if (x >> 2) { x >>= 2; p += 2; }
+    if (x >> 1) p += 1;
+    return p;
+}
+
+// (hi:lo + a sticky part below) x 2^e, rounded to 24 bits, as a float of the sign given
+static inline fl fl_round(u32 sign, s32 e, u32 hi, u32 lo, u32 sticky) {
+    if ((hi | lo) == 0u) return 0u;
+    const s32 p = hi ? (s32)(32u + fl_msb(hi)) : (s32)fl_msb(lo);
+    s32 s = p - 23;
+    u32 m;
+    if (s <= 0) m = lo << (u32)(-s);
+    else {
+        u32 rbit, below;                                  // the first bit dropped, and whether any lower one is set
+        if (s < 32) {
+            m = (lo >> (u32)s) | (hi << (u32)(32 - s));
+            rbit = (lo >> (u32)(s - 1)) & 1u;
+            below = s > 1 ? lo & ((1u << (u32)(s - 1)) - 1u) : 0u;
+        } else if (s == 32) {
+            m = hi; rbit = lo >> 31; below = lo & 0x7fffffffu;
+        } else {
+            m = hi >> (u32)(s - 32);
+            rbit = (hi >> (u32)(s - 33)) & 1u;
+            below = lo | (s > 33 ? hi & ((1u << (u32)(s - 33)) - 1u) : 0u);
+        }
+        if (rbit && (below || sticky || (m & 1u))) ++m;
+        if (m == 0x1000000u) { m >>= 1; ++s; }
+    }
+    const s32 be = e + s + 150;
+    return (sign << 31) | ((u32)be << 23) | (m & 0x7fffffu);
+}
+static inline fl fl_of_int(s32 v) { return v < 0 ? fl_round(1u, 0, 0u, (u32)(-v), 0u) : fl_round(0u, 0, 0u, (u32)v, 0u); }
+static inline fl fl_scale2(fl x, s32 n) { return (x & 0x7fffffffu) ? x + ((u32)n << 23) : x; }   // x 2^n, exact
+static inline fl fl_neg(fl x) { return (x & 0x7fffffffu) ? x ^ 0x80000000u : 0u; }
+static inline int fl_lt(fl a, fl b) {                     // a < b, as the page compares: signed magnitudes
+    const s32 ia = (a >> 31) ? -(s32)(a & 0x7fffffffu) : (s32)a, ib = (b >> 31) ? -(s32)(b & 0x7fffffffu) : (s32)b;
+    return ia < ib;
+}
+static inline fl fl_mul(fl a, fl b) {
+    if (!(a & 0x7fffffffu) || !(b & 0x7fffffffu)) return 0u;
+    const u32 ma = (a & 0x7fffffu) | 0x800000u, mb = (b & 0x7fffffu) | 0x800000u;
+    const s32 e = (s32)((a >> 23) & 255u) + (s32)((b >> 23) & 255u) - 300;
+    return fl_round((a ^ b) >> 31, e, mulhi(ma, mb), ma * mb, 0u);
+}
+static inline fl fl_div(fl a, fl b) {                    // b not 0
+    if (!(a & 0x7fffffffu)) return 0u;
+    const u32 ma = (a & 0x7fffffu) | 0x800000u, mb = (b & 0x7fffffu) | 0x800000u;
+    u32 q = 0, r = ma;
+    for (u32 i = 0; i < 26u; ++i) { q <<= 1; if (r >= mb) { r -= mb; q |= 1u; } r <<= 1; }   // ma x 2^25 / mb
+    const s32 e = (s32)((a >> 23) & 255u) - (s32)((b >> 23) & 255u) - 25;
+    return fl_round((a ^ b) >> 31, e, 0u, q, r != 0u);
+}
+static inline fl fl_add(fl a, fl b) {
+    if (!(a & 0x7fffffffu)) return b;
+    if (!(b & 0x7fffffffu)) return a;
+    if ((a & 0x7fffffffu) < (b & 0x7fffffffu)) { const fl t = a; a = b; b = t; }
+    const u32 ea = (a >> 23) & 255u, eb = (b >> 23) & 255u;
+    const u32 A = ((a & 0x7fffffu) | 0x800000u) << 6;
+    u32 B = ((b & 0x7fffffu) | 0x800000u) << 6;
+    const u32 d = ea - eb;
+    if (d > 31u) B = 1u;                                  // only a sticky part left
+    else if (d) B = (B >> d) | ((B & ((1u << d) - 1u)) != 0u);
+    const u32 M = ((a ^ b) >> 31) ? A - B : A + B;
+    if (M == 0u) return 0u;
+    return fl_round(a >> 31, (s32)ea - 156, 0u, M, 0u);
+}
+static inline fl fl_sub(fl a, fl b) { return fl_add(a, fl_neg(b)); }
+static inline s32 fl_trunc(fl x) {                       // toward 0; |x| under 2^31
+    const s32 be = (s32)((x >> 23) & 255u);
+    if (be < 127) return 0;
+    const u32 m = (x & 0x7fffffu) | 0x800000u;
+    const s32 sh = be - 150;
+    const u32 v = sh >= 0 ? m << (u32)sh : m >> (u32)(-sh);
+    return (x >> 31) ? -(s32)v : (s32)v;
+}
+
+// ---------------------------------------------------------------- the drum sampler's key wave (version 11)
+// How TE's drum sampler page draws a key's wave (OS 1.7.3+0, read 2026-12-02 and held against its page in the
+// emulator pixel for pixel; research/knowledge/os/drum-sampler.md, "How the page draws the key's wave"):
+// - the view: the key's in and out as fractions of the sound's capacity, each divided by 32767 / 32768, widened by a
+//   tenth of their span each side (cut at 0 and 1); the in and out zooms: the point (the record's word / 2^31) less and
+//   plus 237 / capacity (474 frames over the panel's 474 columns);
+// - the columns: frames sf = (in x capacity) and ef cut to whole frames, step (ef - sf) / columns; column i at
+//   frame i x step + sf. A step over 64 frames reads the sample's overview (each 64 frames' sample of the greatest
+//   size, the first such), one block a column; else the sample itself, the greatest of a column's frames. A value is
+//   a sample >> 5 (1024 = full scale);
+// - the key's gain, k = (g x g) x 16384 cut to a whole number, g the record's gain word / 2^31 divided by 32767 / 32768;
+//   each value (v x k) >> 10, held to -1024..1024;
+// - the bars (the KEY view): each column's size smoothed with the column before (0.7 / 0.3 in 1024ths), half of it
+//   times the panel's height in rows, both ways from the middle; the zooms: unsmoothed, from the middle to the value.
+static inline s32 te_size(s32 v) { const s32 x = v < 0 ? -v : v; return x > 32767 ? 32767 : x; }   // ABS (V)
+static inline fl te_norm(u32 word) { return fl_div(fl_scale2(fl_of_int((s32)word), -31), (fl)FL_HI); }
+// The KEY view's [a, b] from the key's in and out words
+static inline void te_view_key(u32 in_w, u32 out_w, fl& a, fl& b) {
+    const fl s = te_norm(in_w), e0 = te_norm(out_w);
+    const fl e = fl_lt(s, e0) ? e0 : s;
+    const fl m = fl_mul(fl_sub(e, s), (fl)FL_TENTH);
+    a = fl_sub(s, m);
+    if (a >> 31) a = 0u;
+    b = fl_add(e, m);
+    if (!fl_lt(b, (fl)FL_ONE)) b = FL_ONE;
+}
+// The in or out zoom's [a, b] around a point's word. Version 12: TE holds the point inside [half, 1 - half] first, so a
+// key at the sample's very start (or end) zooms on the first (or last) 474 frames, not on frames before the start
+static inline void te_view_zoom(u32 word, u32 cap, fl& a, fl& b) {
+    const fl x = fl_scale2(fl_of_int((s32)word), -31);
+    const fl half = fl_div(fl_of_int(237), fl_of_int((s32)cap));
+    const fl top = fl_sub((fl)FL_ONE, half);
+    fl c = fl_lt(half, x) ? x : half;
+    if (!fl_lt(c, top)) c = top;
+    a = fl_sub(c, half); b = fl_add(half, c);
+}
+// Version 12: TE's ease into a zoom (its page's draw, OS 1.7.3+0). It keeps the view it drew last and a time t (0 while
+// no zoom is on). In a zoom, each frame: k = max(t - 0.5, 0) + 0.6, at most 1; the view = (1 - k) x the view kept + k x
+// the zoom's; then t += the frame's milliseconds / 1024 x 2. So a zoom entered from the KEY view closes 60 % of the way
+// at each frame for its first quarter second and lands at once after 0.45 s; one entered from the other zoom (t long
+// past 0.45) lands at once. Each step in TE's own float arithmetic and order.
+static inline void te_ease(fl ka, fl kb, fl ta, fl tb, fl& t, u32 dt_ms, fl& a, fl& b) {
+    const fl d = fl_sub(t, 0x3f000000u);                       // t - 0.5
+    const fl u = ((d >> 31) && d != 0x80000000u) ? 0u : d;      // below 0: 0 (TE leaves -0 as it is)
+    fl k = fl_add(u, 0x3f19999au);                              // + 0.6
+    if (!fl_lt(k, (fl)FL_ONE)) k = FL_ONE;
+    const fl r = fl_sub((fl)FL_ONE, k);
+    a = fl_add(fl_mul(r, ka), fl_mul(k, ta));
+    b = fl_add(fl_mul(kb, r), fl_mul(tb, k));
+    t = fl_add(fl_scale2(fl_of_int((s32)dt_ms), -9), t);       // (ms / 1024) x 2: both exact
+}
+// Version 12: TE's fade (the attack, or the release, by the fade mode: the direction word's two low bits) on its page,
+// read at its draw (OS 1.7.3+0) and held against its page in the emulator. In 1024ths of the view, from the in's and the
+// out's shares i and o (not cut): L = ((((o - i) x k) >> 10) x 409) >> 10, k the attack as a float x 1024 cut; the
+// attack's range [i, i + L) (mode 0 or 2), the release's [o - L, o) (mode 1 or 2). A column c (of 474) lies in a range
+// [x0, x1) when 474 x0 <= 1024 c < 474 x1; its share f = ((1024 c / 474 - x0) << 10) / (x1 - x0); the panel's rows from
+// its top + 1 down to bot - ((bot - top) f >> 10) (attack) or top + ((bot - top) f >> 10) (release) are TE's grey under
+// the wave; the attack's range is asked first.
+static inline void fade_ranges(s32 i, s32 o, s32 k, u32 mode, s32& a0, s32& a1, s32& r0, s32& r1) {
+    const u32 span = o > i ? (u32)(o - i) : 0u;
+    const s32 L = (s32)((((span * (u32)(k < 0 ? 0 : k)) >> 10) * 409u) >> 10);   // span under 2^22, k at most 1024
+    a0 = a1 = r0 = r1 = 0;
+    if (mode == 0u || mode == 2u) { a0 = i; a1 = i + L; }
+    if (mode == 1u || mode == 2u) { r0 = o - L; r1 = o; }
+}
+static inline s32 fade_frac(u32 c, s32 x0, s32 x1) {
+    const s32 at = (s32)(c << 10);
+    if (!(474 * x0 <= at && at < 474 * x1)) return -1;
+    const u32 pv = udiv(c << 10, 474u);
+    return (s32)udiv((pv - (u32)x0) << 10, (u32)(x1 - x0));   // pv >= x0 here; under 2^22 << 10
+}
+// The last row of column c TE paints grey from the panel's top + 1 down (under the wave); top when none
+static inline s32 fade_split(u32 c, s32 a0, s32 a1, s32 r0, s32 r1, s32 top, s32 bot) {
+    s32 f = a1 > a0 ? fade_frac(c, a0, a1) : -1;
+    if (f >= 0 && f < 1024) return bot - (((bot - top) * f) >> 10);
+    f = r1 > r0 ? fade_frac(c, r0, r1) : -1;
+    if (f >= 0 && f < 1024) return top + (((bot - top) * f) >> 10);
+    return top;
+}
+// Version 12: TE's ATTACK number: the attack word as its float (the drum type's range, as the in and out), x 100, cut
+static inline u32 te_percent(u32 word) { const s32 v = fl_trunc(fl_mul(te_norm(word), 0x42c80000u)); return v < 0 ? 0u : (u32)v; }
+// log2 of a positive float in 2^-24ths, from its bits: the exponent, then the mantissa's bits by squaring (as on paper)
+static inline s32 fl_log2_q24(fl x) {
+    s32 e = (s32)((x >> 23) & 255u) - 127;
+    u32 y = ((x & 0x7fffffu) | 0x800000u) << 8;                 // [1, 2) in 2^-31ths
+    s32 f = 0;
+    for (u32 i = 0; i < 24u; ++i) {
+        const u32 h = mulhi(y, y);                                // y^2 in 2^-30ths of [1, 4)
+        f <<= 1;
+        if (h >= 0x80000000u) { y = h; f |= 1; }                  // y^2 >= 2: halved, a bit of 1
+        else y = h << 1;
+    }
+    return e * (1 << 24) + f;
+}
+// Version 12: TE's gain in its header: 20 log10(16 g^2) cut toward 0, g the gain word as its float; "-inf" below -80
+// (answered as -1000). 20 log10(2) = 6.0205999 in 2^-28ths: 1616142483 (log2 in 2^-24ths x that >> 28, sign kept)
+static inline s32 te_db(u32 word) {
+    const fl g = te_norm(word);
+    const fl x = fl_mul(fl_mul(g, g), 0x41800000u);
+    if (!(x & 0x7fffffffu) || (x >> 31)) return -1000;
+    const s32 l = fl_log2_q24(x);
+    const u32 m = (u32)(l < 0 ? -l : l);
+    // m x 6.0206 in 2^-24ths, from 32-bit products: m (under 2^31) x 1616142483 / 2^28
+    const u32 hi = mulhi(m, 1616142483u), lo = m * 1616142483u;
+    const u32 q24 = (hi << 4) | (lo >> 28);                      // the product >> 28: dB in 2^-24ths
+    const s32 db = (s32)(q24 >> 24);
+    const s32 v = l < 0 ? -db : db;
+    return v < -80 ? -1000 : v;
+}
+// A ruler's move (1024ths of a pixel) for the point x in the view [a, b]: TE cuts the share to 1024ths, then takes it of
+// the panel's 474.5 pixels
+static inline s32 te_share(fl x, fl a, fl b) { return fl_trunc(fl_mul(fl_div(fl_sub(x, a), fl_sub(b, a)), 0x44800000u)); }
+static inline s32 te_ruler_of(s32 k) {
+    k = k > 4096 ? 4096 : k < -4096 ? -4096 : k;        // a point far outside the view (then hidden, as on TE's page)
+    return (k * 485888) >> 10;
+}
+static inline s32 te_ruler(fl x, fl a, fl b) { return te_ruler_of(te_share(x, a, b)); }
+// The gain's factor, 1024 at 0 dB
+static inline u32 te_gain_k(u32 word) { const fl g = te_norm(word); return (u32)fl_trunc(fl_mul(fl_mul(g, g), 0x46800000u)); }
+static inline s32 te_scaled(s32 v, u32 k) { const s32 p = (v * (s32)k) >> 10; return p > 1024 ? 1024 : p < -1024 ? -1024 : p; }
+// A frame of the view: frames [sf, ef] over n columns
+struct TeSpan { s32 sf, ef; fl step, sff; };
+static inline void te_span(fl a, fl b, u32 cap, u32 n, TeSpan& s) {
+    const fl capf = fl_of_int((s32)cap);
+    s.sf = fl_trunc(fl_mul(a, capf)); s.ef = fl_trunc(fl_mul(b, capf));
+    s.step = fl_div(fl_of_int(s.ef - s.sf), fl_of_int((s32)n));
+    s.sff = fl_of_int(s.sf);
+}
+// Version 12: the columns' numbers as floats, worked out once (474 at most): the same bits fl_of_int gives
+static inline fl fl_col(u32 i) {
+    static fl table[512];
+    static u32 made;
+    if (!made) { for (u32 k = 0; k < 512u; ++k) table[k] = fl_of_int((s32)k); made = 1; }
+    return i < 512u ? table[i] : fl_of_int((s32)i);
+}
+static inline fl te_x(const TeSpan& s, u32 i) { return fl_add(fl_mul(fl_col(i), s.step), s.sff); }
+static inline int te_coarse(const TeSpan& s) { return fl_lt(0x42800000u, s.step & 0x7fffffffu); }   // over 64 frames
+// The smoothing of the KEY view's bars: the size before, the next value
+static inline s32 te_smooth(s32 prev, s32 v) { const s32 x = v < 0 ? -v : v; return ((x * 716) >> 10) + ((prev * 308) >> 10); }
+
 // ---------------------------------------------------------------- a sample's numbers, for the chop
 enum { PEAK = 64, HOP = 256, PEAKS_MOST = 13784, HOPS_MOST = 3448, CANDS_MOST = 160, CUTS_MOST = 24 };
 
