@@ -199,7 +199,8 @@ struct LineCall { int32_t x1, y1, x2, y2, half; uint32_t colour; };
 static std::vector<LineCall> lines_drawn;
 void host_line(const int32_t* p1, const int32_t* p2, int32_t half, uint32_t colour) { lines_drawn.push_back({ p1[0], p1[1], p2[0], p2[1], half, colour }); }
 extern "C" {
-int op1f_option(const Op1fCard*, unsigned option) { return option == 0 ? option_kits : OP1F_BAD_NAME; }
+static int option_dark = 0;                              // version 16: DARK MODE
+int op1f_option(const Op1fCard*, unsigned option) { return option == 0 ? option_kits : option == 1 ? option_dark : OP1F_BAD_NAME; }
 int op1f_page_hold(const Op1fCard*, unsigned redraw) { ++holds_asked; if (redraw) ++holds_redraw; return 1; }
 void op1f_paint_box(void* cv, int x, int y, int w, int h, unsigned colour) {
     if (cv != canvas_px) { std::printf("FAIL: a paint on another canvas\n"); ++fails; return; }
@@ -711,7 +712,9 @@ static void stale_keep_checks() {
         if (st.chop) { press(57); frames(2); }
         make_sample(4, 300000, 99, hits); obj_words[4] = 2 * 300000 + 8;
         ms += 400; frames(80);
-        press(57); frames(2); turn(0, 1); frames(30); press(57); frames(2);   // a chop, kept on leaving the view
+        // a chop, kept on leaving the view (version 16: TRANSIENT's, by the ochre click: the turns above had left the way at
+        // LAZY, whose untapped key 1 is put back on leaving, which is no chop)
+        press(57); frames(2); turn(0, -3); frames(2); press(55); frames(30); press(57); frames(2);
         input(OP1F_DOWN, 41); input(OP1F_UP, 41); frames(3);                    // a key event with the page up: the keep
         CHECK(keep_pending == 0, "the chop kept (%u owed)", (unsigned)keep_pending);
         uint32_t ours0 = 0;
@@ -982,6 +985,236 @@ static void branch_free_checks() {
             CHECK(nearest_zero(w, f) == nearest_zero_v8(w, f), "nearest_zero at %u (stereo %u)", f, stereo);
             CHECK(refine_onset(w.d, stereo, frames, f) == refine_onset_v8(w.d, stereo, frames, f), "refine_onset at %u (stereo %u)", f, stereo);
         }
+    }
+}
+
+
+// ---- version 16 (a user's feedback, 2026-12-06): LAZY's key 1 kept as the head of the chop; the trim (shift + ochre
+// and grey in the CHOP view); the points moved (shift + blue picks, shift + orange moves); every knob held sets its value
+// on every key.
+static uint32_t end_frame(uint32_t key) { return frame_of_q31(rec(4, key, R_END), 1); }
+static int shift_turn(unsigned knob, int steps) { return input(OP1F_TURN, knob, steps * 1024, 1); }
+// keys k and k + 1 meet: k's end the frame before k + 1's start (a frame of rounding either way)
+static bool meets(uint32_t k) { const int32_t d = (int32_t)start_frame(k + 1) - (int32_t)end_frame(k); return d >= 0 && d <= 2; }
+static void lazy_taps(uint32_t a, uint32_t b) {
+    voice_keys[0] = 0; voice_mem[VOICE_STATE / 4] = 1;
+    voice_mem[VOICE_POS / 4] = a << 11; input(OP1F_DOWN, 42); input(OP1F_UP, 42);
+    voice_mem[VOICE_POS / 4] = b << 11; input(OP1F_DOWN, 28); input(OP1F_UP, 28);
+    frames(3);
+    voice_mem[VOICE_STATE / 4] = 0;
+}
+static void v16_checks(const char* dir) {
+    // ---- LAZY kept: key 1 plays from the start to where key 2 starts, not the whole sample
+    fresh_start();
+    press(57); frames(2); turn(0, 3); frames(2);
+    CHECK(texts["c1"] == "lazy" && end_frame(0) >= 299990, "LAZY: key 1 the whole sample in the CHOP view (%s, to %u)", texts["c1"].c_str(), end_frame(0));
+    lazy_taps(hits[3] + 900, hits[7] + 900);
+    const uint32_t k2 = start_frame(1);
+    CHECK(k2 + 3000 > hits[3] && k2 < hits[3] + 1000, "LAZY: key 2 starts on the first tap's hit (%u, hit %u)", k2, hits[3]);
+    press(57); frames(3);
+    CHECK(!st.chop, "LAZY: left, kept");
+    CHECK(start_frame(0) == 0 && meets(0) && end_frame(0) < 299000, "version 16: LAZY kept: key 1 stops where key 2 starts (key 1 %u-%u, key 2 from %u)", start_frame(0), end_frame(0), start_frame(1));
+    CHECK(start_frame(1) == k2, "version 16: LAZY kept: key 2 as the tap made it (%u, %u)", start_frame(1), k2);
+    // left with no tap: key 1 as it was before LAZY took it
+    fresh_start();
+    {
+        const uint32_t s0 = rec(4, 0, R_START), e0 = rec(4, 0, R_END), m0 = rec(4, 0, R_MODE);
+        press(57); frames(2); turn(0, 3); frames(2);
+        CHECK(end_frame(0) >= 299990, "LAZY: key 1 the whole sample (to %u)", end_frame(0));
+        press(57); frames(3);
+        CHECK(rec(4, 0, R_START) == s0 && rec(4, 0, R_END) == e0 && rec(4, 0, R_MODE) == m0, "version 16: LAZY left with no tap: key 1 put back (%08x-%08x %08x)", rec(4, 0, R_START), rec(4, 0, R_END), rec(4, 0, R_MODE));
+    }
+    // the other ways: every key ends where the next one's slice starts; the last slice ends at the sample's end
+    for (uint32_t m = 0; m < 3; ++m) {
+        fresh_start();
+        press(57); frames(2);
+        if (m) turn(0, (int)m); else press(55);
+        frames(2); press(57); frames(3);
+        uint32_t k = 0, bad = 0;
+        while (k + 1 < KEYS && start_frame(k + 1) > start_frame(k)) { bad += !meets(k); ++k; }
+        CHECK(bad == 0 && k > 0, "version 16: way %u kept: each key stops where the next starts (%u of %u)", m, bad, k);
+        CHECK(end_frame(k) >= 299990, "version 16: way %u kept: the last slice to the sample's end (key %u to %u)", m, k + 1, end_frame(k));
+    }
+
+    // ---- the trim: shift + ochre and shift + grey in the CHOP view; every way inside it; the sample never written
+    fresh_start();
+    const std::vector<int16_t> before(sample[4].begin(), sample[4].begin() + 600000);
+    press(57); frames(2);
+    shift_now = 1; frames(2);
+    CHECK(texts["c2"] == "0.00 s" && texts["c3"] == "6.80 s", "version 16: shift in the CHOP view: the region (%s, %s)", texts["c2"].c_str(), texts["c3"].c_str());
+    CHECK(shown_parts["pmg"] == 0, "version 16: no play mode icon over the region's header");
+    CHECK(shift_turn(1, 100), "version 16: shift + ochre taken in the CHOP view");
+    frames(2); shift_turn(2, -100); frames(2);
+    CHECK(texts["c2"].rfind("1.4", 0) == 0 && texts["c3"].rfind("5.3", 0) == 0, "version 16: the trim's start and end (%s, %s)", texts["c2"].c_str(), texts["c3"].c_str());
+    const uint32_t lo = start_frame(0);
+    CHECK(lo + 700 > 63200 && lo < 63200 + 700, "version 16: TRANSIENT from the trim's start (%u)", lo);
+    {
+        uint32_t out = 0;
+        for (uint32_t k = 0; k < KEYS; ++k) out += start_frame(k) + 1 < lo || end_frame(k) > 236800 + 700;
+        CHECK(out == 0, "version 16: TRANSIENT: every key inside the trim (%u outside)", out);
+    }
+    clear_canvas(); frame(0);
+    CHECK(moves["ri"].size() == 9 && std::abs(moves["ri"][6] / 1024 - (3 + (int)(474.0 * lo / 300000))) <= 3, "version 16: the in ruler at the trim's start (x %d)", moves["ri"].empty() ? -1 : moves["ri"][6] / 1024);
+    ppm(dir, "v16-chop-trim");
+    shift_now = 0; frames(2);
+    turn(0, 1); frames(2);                                // EVEN, 8 parts, inside the trim
+    CHECK(texts["c1"] == "even", "EVEN (%s)", texts["c1"].c_str());
+    {
+        const uint32_t hi = end_frame(7) + 1, part = (hi - lo) / 8;
+        uint32_t bad = 0;
+        for (uint32_t k = 0; k < 7; ++k) { bad += !meets(k); const int32_t d = (int32_t)(start_frame(k + 1) - start_frame(k)) - (int32_t)part; bad += d > 800 || d < -800; }
+        CHECK(bad == 0 && hi + 700 > 236800 && hi < 236800 + 700 && start_frame(8) == start_frame(0), "version 16: EVEN's 8 equal parts inside the trim (%u off, %u..%u)", bad, lo, hi);
+    }
+    // ---- the points moved: shift + blue picks one, shift + orange moves it; the keys follow
+    shift_now = 1; frames(2);
+    CHECK(texts["c1"] == "point 1", "version 16: the first point picked (%s)", texts["c1"].c_str());
+    shift_turn(0, 2); frames(2);
+    CHECK(texts["c1"] == "point 3", "version 16: shift + blue picks the third (%s)", texts["c1"].c_str());
+    {
+        const uint32_t s3 = start_frame(3), s4 = start_frame(4), s1 = start_frame(1), mode3 = rec(4, 3, R_MODE);
+        shift_turn(3, 5); frames(2);
+        const uint32_t n3 = start_frame(3);
+        CHECK(n3 > s3 + 5 * 632 - 600 && n3 < s3 + 5 * 632 + 600, "version 16: shift + orange moves key 4's start 5 columns on (%u to %u)", s3, n3);
+        CHECK(meets(2) && start_frame(4) == s4 && start_frame(1) == s1 && rec(4, 3, R_MODE) == mode3, "version 16: key 3 ends where key 4 starts now; the others stay");
+        CHECK(start_frame(11) == n3, "version 16: the slice's other key follows (key 12 %u)", start_frame(11));
+        const int32_t a = sample[4][2 * n3] + sample[4][2 * n3 + 1], b = sample[4][2 * (n3 - 1)] + sample[4][2 * (n3 - 1) + 1];
+        CHECK(a == 0 || (a < 0) != (b < 0), "version 16: the point moved onto a zero crossing (%d, %d)", b, a);
+        clear_canvas(); frame(0);
+        CHECK(count_colour(OP1F_COLOUR(0xe5, 0x28, 0x17), 3, 40, 478, 125) >= 80, "version 16: the point picked shown red");
+        ppm(dir, "v16-chop-point");
+        shift_turn(3, -2000); frames(2);
+        CHECK(start_frame(3) > start_frame(2) + 400 && meets(2), "version 16: a point stops short of the one before (%u, %u)", start_frame(2), start_frame(3));
+        shift_turn(3, 3000); frames(2);
+        CHECK(start_frame(3) + 400 < start_frame(4) && meets(3), "version 16: and of the one after (%u, %u)", start_frame(3), start_frame(4));
+        input(OP1F_DOWN, 15); input(OP1F_UP, 15); frames(2);   // key 6 struck: its slice's start picked
+        CHECK(texts["c1"] == "point 5", "version 16: a key struck picks its slice's start (%s)", texts["c1"].c_str());
+    }
+    shift_now = 0; frames(2);
+    {
+        const uint32_t s3 = start_frame(3);
+        press(57); frames(3);
+        CHECK(!st.chop && start_frame(3) == s3 && start_frame(0) == lo, "version 16: the points moved kept on leaving");
+        CHECK(std::equal(before.begin(), before.end(), sample[4].begin()), "version 16: the sample itself never written");
+    }
+    // a key struck when the CHOP view opens chops nothing
+    {
+        const uint32_t s5 = rec(4, 5, R_START);
+        press(57); frames(2); input(OP1F_DOWN, 15); input(OP1F_UP, 15); frames(3);
+        CHECK(rec(4, 5, R_START) == s5, "version 16: a key struck in the CHOP view chops nothing");
+        // undo after the trim: every key as at the view's coming
+        shift_turn(1, 30); frames(2);
+        CHECK(rec(4, 5, R_START) != s5, "version 16: a trim turn chops");
+        press(57, 1); frames(3);
+        CHECK(rec(4, 5, R_START) == s5 && !st.chop, "version 16: undo puts the keys back");
+    }
+    // LAZY inside the trim: key 1 the region, kept as its head
+    press(57); frames(2); turn(0, 2); frames(2);
+    CHECK(texts["c1"] == "lazy", "LAZY (%s)", texts["c1"].c_str());
+    {
+        const uint32_t lo2 = start_frame(0), hi2 = end_frame(0);
+        CHECK(lo2 > 60000 && hi2 < 240000, "version 16: LAZY's key 1 the trimmed region (%u..%u)", lo2, hi2);
+        lazy_taps(hits[4] + 900, hits[6] + 900);
+        press(57); frames(3);
+        CHECK(start_frame(0) == lo2 && meets(0), "version 16: LAZY inside the trim, kept: key 1 the head (%u-%u, key 2 %u)", start_frame(0), end_frame(0), start_frame(1));
+    }
+
+    // ---- every knob held: its value onto every key (the KEY view)
+    fresh_start();
+    unit_key = 4; unit_knob = -1; input(OP1F_DOWN, 41); input(OP1F_UP, 41); frames(3);   // key 5 shown (the unit's page too)
+    set_rec(4, 4, R_DIR, 0x6ee00001u); set_rec(4, 4, R_PAN, 0x50000001u); set_rec(4, 4, R_ATTACK, 0x01cb0000u); set_rec(4, 4, R_GAIN, 0x30000000u);
+    set_rec(4, 4, R_MODE, 0x70000000u);
+    for (uint32_t k = 0; k < KEYS; ++k) if (k != 4) { set_rec(4, k, R_DIR, 0x20000000u); set_rec(4, k, R_PAN, 0x40000000u); set_rec(4, k, R_ATTACK, 0); set_rec(4, k, R_GAIN, 0x20000000u); }
+    frames(3);
+    auto all = [&](uint32_t w, uint32_t v) { uint32_t n = 0; for (uint32_t k = 0; k < KEYS; ++k) n += rec(4, k, w) == v; return n; };
+    auto hold = [&](unsigned knob, unsigned shift) {
+        input(shift ? OP1F_DOWN_SHIFT : OP1F_DOWN, 61 + knob, 0, shift); frames(34); input(OP1F_UP, 61 + knob);
+        const int a = press(54 + knob, shift); frames(2); return a;
+    };
+    CHECK(hold(0, 1) == 1, "version 16: shift + blue held: its click taken");
+    CHECK(all(R_DIR, 0x6ee00000u) == KEYS - 1 && rec(4, 4, R_DIR) == 0x6ee00001u && texts["ms"] == "direction to all keys",
+          "version 16: shift + blue held: every key's direction, each key's fade mode kept (%u, %s)", all(R_DIR, 0x6ee00000u), texts["ms"].c_str());
+    CHECK(hold(1, 1) == 1, "version 16: shift + ochre held: its click taken (no L+R / A+B of the unit's)");
+    CHECK(all(R_PAN, 0x50000001u) == KEYS && texts["ms"] == "pan to all keys", "version 16: shift + ochre held: every key's pan and its law (%u, %s)", all(R_PAN, 0x50000001u), texts["ms"].c_str());
+    set_rec(4, 4, R_DIR, 0x6ee00002u); frames(2);
+    CHECK(hold(2, 1) == 1, "version 16: shift + grey held: its click taken (no fade mode of the unit's)");
+    CHECK(all(R_ATTACK, 0x01cb0000u) == KEYS && all(R_DIR, 0x6ee00002u) == KEYS && texts["ms"] == "att+rel to all keys",
+          "version 16: shift + grey held: every key's attack and fade mode (%u, %u, %s)", all(R_ATTACK, 0x01cb0000u), all(R_DIR, 0x6ee00002u), texts["ms"].c_str());
+    CHECK(hold(3, 1) == 1 && !st.chop, "version 16: shift + orange held: its click taken (no snap)");
+    CHECK(all(R_GAIN, 0x30000000u) == KEYS && texts["ms"] == "gain to all keys", "version 16: shift + orange held: every key's gain (%u, %s)", all(R_GAIN, 0x30000000u), texts["ms"].c_str());
+    CHECK(hold(3, 0) == 1 && !st.chop, "version 16: orange held: its click taken, no CHOP view (chop %u)", st.chop);
+    CHECK(all(R_MODE, 0x70000000u) == KEYS && texts["ms"] == "play mode to all keys", "version 16: orange held: every key's play mode (%u, %s)", all(R_MODE, 0x70000000u), texts["ms"].c_str());
+    press(57); frames(2); press(55); frames(2);              // a chop: the modes set by the hold are the owner's, kept
+    CHECK(all(R_MODE, 0x70000000u) == KEYS, "version 16: a chop keeps the play mode set for every key (%u)", all(R_MODE, 0x70000000u));
+    press(57); frames(2);
+    // against an accidental hold: a key struck, or another knob turned, during the press; a short press as before
+    set_rec(4, 4, R_PAN, 0x48000000u); frames(2);
+    input(OP1F_DOWN_SHIFT, 62, 0, 1); frames(5); input(OP1F_DOWN, 39); input(OP1F_UP, 39); frames(34); input(OP1F_UP, 62);
+    CHECK(press(55, 1) == 0 && all(R_PAN, 0x48000000u) <= 1, "version 16: a key struck during the press: no hold, the click the unit's");
+    input(OP1F_DOWN, 41); input(OP1F_UP, 41); frames(2);
+    input(OP1F_DOWN_SHIFT, 62, 0, 1); frames(5); turn(2, 1); frames(34); input(OP1F_UP, 62);
+    CHECK(press(55, 1) == 0 && all(R_PAN, 0x48000000u) <= 1, "version 16: another knob turned during the press: no hold");
+    input(OP1F_DOWN, 64); frames(5); input(OP1F_UP, 64);
+    CHECK(press(57) == 1, "version 16: a short orange press: its click ours"); frames(2);
+    CHECK(st.chop, "version 16: a short orange press opens the CHOP view as before");
+    press(57); frames(2);
+    // ---- dark mode: off, the page as it was; on, the panels dark (the picture's ground stood in for: TE's light ground
+    // in the key, its grey outside, a letter's pixel)
+    {
+        auto picture = [&]() {
+            clear_canvas();
+            for (int y = 41; y <= 215; ++y) for (int x = 3; x <= 476; ++x)
+                if (y <= 125 || y >= 131) canvas_px[y][x] = (uint16_t)(out_of_key(x) ? C_SHADE : C_LIGHT);
+            canvas_px[45][8] = 0; canvas_px[46][8] = (uint16_t)mix256(0, C_LIGHT, 128);   // the L letter's pixels
+        };
+        frames(2);
+        picture(); frame(0);
+        static uint16_t light[224][480];
+        std::memcpy(light, canvas_px, sizeof light);
+        option_dark = 1; picture(); frame(0);
+        int x_in = -1, x_out = -1;
+        for (int x = 20; x < 470; ++x) { if (x_in < 0 && !out_of_key(x)) x_in = x; if (x_out < 0 && out_of_key(x)) x_out = x; }
+        int wave_in = 0, ground_in = 0, ground_out = 0, light_left = 0;
+        for (int y = 42; y < 125; ++y) for (int x = 20; x < 470; ++x) {
+            const uint16_t c = canvas_px[y][x];
+            wave_in += c == D_WIN; ground_in += c == D_GIN; ground_out += c == D_GOUT;
+            light_left += c == C_LIGHT || c == C_WAVE;
+        }
+        CHECK(wave_in > 100 && ground_in > 1000 && light_left == 0, "version 16: dark: the key's wave off-white, its ground near black (%d, %d, %d light left)", wave_in, ground_in, light_left);
+        CHECK(x_out < 0 || ground_out > 100, "version 16: dark: the ground outside the key darker still (%d)", ground_out);
+        CHECK(canvas_px[45][8] == D_LETTER && ((canvas_px[46][8] >> 5) & 63) >= 20, "version 16: dark: the letters light grey (%04x %04x)", canvas_px[45][8], canvas_px[46][8]);
+        CHECK(canvas_px[41][200] == D_EDGE && canvas_px[80][3] == D_EDGE, "version 16: dark: the panel's faint edge");
+        {   // the edge all round: no plain dark ground on a panel's first or last row, rulers' columns too
+            int open_ = 0, ox = -1, oy = -1;
+            const int rows[4] = { 41, 125, 131, 215 };
+            for (int k = 0; k < 4; ++k) for (int x = 3; x <= 476; ++x) {
+                const uint16_t d = canvas_px[rows[k]][x];
+                if (d == D_GIN || d == D_GOUT) { if (!open_) { ox = x; oy = rows[k]; } ++open_; }
+            }
+            CHECK(open_ == 0, "version 16: dark: the faint edge all round (%d gaps, first at x %d y %d)", open_, ox, oy);
+        }
+        {   // every light pixel of the panels' inside has its dark one: the wave stays a wave, the ground a ground
+            int bad = 0, bx = -1, by = -1;
+            for (int y = 42; y < 215; ++y) for (int x = 20; x < 470; ++x) {
+                if (y >= 125 && y <= 131) continue;
+                const uint16_t l = light[y][x], d = canvas_px[y][x];
+                const int ok = l == C_WAVE ? (d == D_WIN || d == D_WOUT) : l == C_LIGHT ? (d == D_GIN || d == D_GOUT)
+                             : l == C_SHADE ? d == D_GOUT : l == C_DIM_SHADE ? d == D_DIM : 1;
+                if (!ok) { if (!bad) { bx = x; by = y; } ++bad; }
+            }
+            CHECK(bad == 0, "version 16: dark: each light pixel its dark one (%d off, first at x %d y %d)", bad, bx, by);
+        }
+        ppm(dir, "v16-dark-key");
+        option_dark = 0; picture(); frame(0);
+        CHECK(std::memcmp(light, canvas_px, sizeof light) == 0, "version 16: dark mode off: the page pixel for pixel as before");
+        (void)x_in;
+    }
+    // version 13's blue kept exactly: a drum key struck during its press does not stop it
+    {
+        const uint32_t P = (3u << 25) | 0x100u;
+        set_rec(4, 4, R_PITCH, P); frames(2);
+        input(OP1F_DOWN, 61); frames(5); input(OP1F_DOWN, 39); input(OP1F_UP, 39); frames(34); input(OP1F_UP, 61);
+        press(54); frames(2);
+        CHECK(all(R_PITCH, P) == KEYS, "version 16: version 13's blue hold as it was (%u)", all(R_PITCH, P));
     }
 }
 
@@ -1426,24 +1659,26 @@ int main(int argc, char** argv) {
             set_rec(4, 9, R_START, q31_of_frame(hits[3] + 777, 1)); set_rec(4, 9, R_END, q31_of_frame(hits[3] + 4099, 1));
         };
         auto restore = [&]() { for (uint32_t k = 0; k < KEYS; ++k) { set_rec(4, k, R_START, original[k][R_START]); set_rec(4, k, R_END, original[k][R_END]); } };
+        // version 16: every key snapped is the ochre (or grey) knob held, the knobs of the in and out; shift + orange
+        // held is the gain for every key now (v16_checks)
         spoil(); frames(2);
         CHECK(!at_zero(4) && !at_zero(9), "version 15: keys 5 and 10 start in sound");
-        CHECK(goes_on(input(OP1F_DOWN_SHIFT, 64, 0, 1)), "version 15: shift + the orange press goes on to the unit (watched)");
+        CHECK(goes_on(input(OP1F_DOWN, 62)), "version 16: the ochre press goes on to the unit (watched)");
         frames(20);
         CHECK(!at_zero(9), "version 15: not yet at 320 ms");
         frames(14);
-        CHECK(at_zero(4) && at_zero(9), "version 15: the hold snaps every key (key 5 %d, key 10 %d)", at_zero(4), at_zero(9));
+        CHECK(at_zero(4) && at_zero(9), "version 16: the ochre held snaps every key (key 5 %d, key 10 %d)", at_zero(4), at_zero(9));
         CHECK(texts["ms"] == "snapped all keys", "version 15: says so (%s)", texts["ms"].c_str());
-        input(OP1F_UP, 64);
-        CHECK(press(57, 1) == 1 && !st.chop, "version 15: the click after the hold taken, no CHOP view");
+        input(OP1F_UP, 62);
+        CHECK(press(55) == 1 && st.zoom == 0, "version 16: the click after the hold taken, no zoom of the unit's");
         frames(2);
         restore(); ms += 2000; frames(2);
-        // seen only at the release; shift let go first: the click (unshifted) still taken, no CHOP view
+        // seen only at the release, the grey knob's
         spoil(); frames(2);
-        input(OP1F_DOWN_SHIFT, 64, 0, 1); ms += 600; input(OP1F_UP, 64);
-        CHECK(press(57) == 1, "version 15: an unshifted click after a hold taken");
+        input(OP1F_DOWN, 63); ms += 600; input(OP1F_UP, 63);
+        CHECK(press(56) == 1, "version 16: the grey click after a hold taken");
         frames(2);
-        CHECK(!st.chop && at_zero(4) && at_zero(9), "version 15: a hold seen at the release snaps every key, no CHOP view (chop %u)", st.chop);
+        CHECK(!st.chop && at_zero(4) && at_zero(9), "version 16: a grey hold seen at the release snaps every key (chop %u)", st.chop);
         restore(); ms += 2000; frames(2);
         // a short shift + orange: only the shown key, as before
         spoil(); frames(2);
@@ -1453,8 +1688,9 @@ int main(int argc, char** argv) {
         CHECK(at_zero(4) && !at_zero(9) && texts["ms"] == "snapped", "version 15: a short press snaps the shown key only (%s)", texts["ms"].c_str());
         // a turn while held: no snap-all
         restore(); spoil(); ms += 2000; frames(2);
-        input(OP1F_DOWN_SHIFT, 64, 0, 1); turn(3, 1); frames(40); input(OP1F_UP, 64);
+        input(OP1F_DOWN, 62); turn(1, 1); frames(40); input(OP1F_UP, 62); press(55); frames(2);
         CHECK(!at_zero(9), "version 15: a press with a turn is no hold");
+        if (st.zoom) { press(55); frames(2); }
         restore(); ms += 2000; frames(2);
         // the DRUM key in the CHOP view: back to the KEY view, nothing changed, the unit not told
         CHECK(press(57) == 1, "version 15: the CHOP view"); frames(2);
@@ -1902,6 +2138,7 @@ int main(int argc, char** argv) {
     switch_after_drop_checks();
     stale_keep_checks();
     play_mode_checks();
+    v16_checks(dir);
     last_sound_checks();
     branch_free_checks();
     for (uint32_t seed = 1; seed <= 6; ++seed) fuzz(seed * 7919u, 40000);

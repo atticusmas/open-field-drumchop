@@ -11,7 +11,10 @@ drumchop is a pack for [open-field](https://github.com/LaP0573/open-field), on a
 | ![the KEY view: TE's drum sampler page, key F2 between its in and out rulers, TE's level bars left of the strip](shots/drumchop-key-view.png) | ![the CHOP view after a tape cut was dropped: TRANSIENT, SENS 50, ORDER, a seam at every key's start](shots/drumchop-chop-transient.png) |
 | ![the CHOP view, EVEN in 5 parts, the struck key's slice light between its rulers](shots/drumchop-chop-even.png) | ![drumchop's page on the author's unit](shots/drumchop-on-a-unit.png) |
 
-The first three pictures are the unit's screen with drumchop 9 on it, taken in an emulator that runs the unit's own firmware (OS 1.7.3). The fourth is the author's unit, with drumchop 8. Version 15 draws the KEY view as TE's own drum sampler page draws it (see "New since version 9").
+| ![the CHOP view with shift held: POINT 3 picked (red), the region trimmed to 1.68 s .. 18.31 s, grey outside it](shots/drumchop16-chop-points.png) | ![a knob held half a second: PLAY MODE TO ALL KEYS](shots/drumchop16-hold.png) |
+| ![the option DARK MODE: the KEY view](shots/drumchop16-dark-key.png) | ![the option DARK MODE: the CHOP view, EVEN in 8 parts](shots/drumchop16-dark-chop.png) |
+
+The first three pictures are the unit's screen with drumchop 9 on it, taken in an emulator that runs the unit's own firmware (OS 1.7.3). The fourth is the author's unit, with drumchop 8. The last four are drumchop 16 in the same emulator: moving the cuts and trimming in the CHOP view, a knob held, and the option DARK MODE. Since version 15 the KEY view is drawn as TE's own drum sampler page draws it (see "New since version 9").
 
 ## What it does
 
@@ -19,7 +22,10 @@ The first three pictures are the unit's screen with drumchop 9 on it, taken in a
 - **Nothing changes when a kit opens.** The sample, the keys' points and their play modes stay as the kit has them, until you chop, drop, paste or snap.
 - **The CHOP view** (the orange click) chops the sample onto the 24 keys by its hits (TRANSIENT), in equal parts (EVEN), on the tape's tempo (BEAT) or by your taps (LAZY), with a map (ORDER, SORT dark to bright, SHUFFLE) and a play mode for all keys.
 - **A tape cut, dropped in.** Lift a cut on the tape, press drop on this page: the cut becomes the drum sound's sample and is chopped at once.
+- **Move the cuts, trim the sample.** In the CHOP view, with shift: pick a cut and move it onto a zero crossing, and set the region every way chops inside.
+- **One key's value onto every key.** Hold a knob half a second: what it sets (pitch, direction, pan, attack, play mode, gain) goes onto all 24 keys.
 - **Copy and paste a key.** Hold a key and press lift; hold another and press drop.
+- **DARK MODE**, an option: the panels near black.
 
 ## How to start
 
@@ -41,11 +47,17 @@ The knobs do what they do on the drum sampler's page, because they go on to it:
 | Turn | pitch | in point | out point | play mode |
 | Shift + turn | direction | pan | attack | gain |
 | Click | fine pitch shown | zoom on the in point | zoom on the out point | **the CHOP view** |
-| Hold 0.5 s (no turn) | **this key's pitch onto every key** of the kit (PITCH TO ALL KEYS) | | | |
 | Shift + click | | stereo L+R or stacking A+B | | **snap**: the key's in and out onto the nearest zero crossings |
-| Shift + hold 0.5 s (no turn) | | | | **snap every key** of the kit (SNAPPED ALL KEYS) |
+| **Hold 0.5 s** (no turn) | **pitch to every key** | **every key snapped** | **every key snapped** | **play mode to every key** |
+| **Shift + hold 0.5 s** (no turn) | **direction to every key** | **pan (L/R or A/B) to every key** | **attack and fade mode to every key** | **gain to every key** |
 
-Strike a key to pick it, as always. Everything but the orange knob's clicks is the drum sampler's own.
+Strike a key to pick it, as always. Everything but the orange knob's clicks and the holds is the drum sampler's own.
+
+**Held: one key's value onto every key.** Hold a knob still for half a second: what that knob turns (with shift, as when you pressed it) is set on all 24 keys from the key shown, and the header says so (`PLAY MODE TO ALL KEYS`). The click the knob makes when you let go is taken, so nothing else follows. A turn of any knob, or a drum key struck, while you hold it, and the hold does nothing (the blue knob's pitch hold stays as before: only its own turn stops it). The direction keeps each key's fade mode; the attack takes the fade mode too. None of the holds has an undo.
+
+**Changed in version 16:** snapping every key moved from shift + orange held (version 15) to the ochre or grey knob held, the knobs of the in and out. Shift + orange held now sets the gain on every key.
+
+**The option DARK MODE** (shift + COM, T1, PACKS, DRUMCHOP; off at first): the panels near black, the wave off-white inside the key (or the light part of the CHOP view) and grey outside it, in both views; the header, the strip, the rulers and every mark as they are. Off, the page is the light one pixel for pixel.
 
 ## The CHOP view
 
@@ -61,7 +73,8 @@ Click the orange knob. The panels show the whole sample with a black seam at eve
 - The DRUM key also leaves the CHOP view, keeping the chop (as the orange click). In the KEY view DRUM goes on to the unit as always.
 - Shift and the orange click: **undo** (every key's points and play mode as they were when you came into the CHOP view) and leave.
 - **TRANSIENT** cuts just before each hit at least as strong as sens asks, the strongest first, at most 24, none closer than 60 ms, on a zero crossing. **EVEN** cuts equal parts. **BEAT** cuts every note at the tape's tempo from the start, so a loop lifted off the tape chops in time.
-- **LAZY**: the lowest key (F) plays the whole sample. Play it and tap other keys while it plays: each tap is a cut, moved back onto the hit it meant (60 ms before the tap to 10 ms after; fingers are late), or onto a zero crossing when there is none. The slices go onto the keys from the second key up. A tap while the lowest key is silent plays its key as usual.
+- **With shift held** the header shows the region and the point picked, and the knobs work on them: **shift + ochre** the region's start, **shift + grey** its end (the trim: every way chops inside it; the grey and the rulers show it; the sample itself is never changed, only the keys' points lie inside it); **shift + blue** picks a point (a cut between two slices; a key struck picks its slice's start), shown red; **shift + orange** moves it a column a step, onto the nearest zero crossing, kept between its neighbours. The keys follow at once, each keeping its slice. A turn without shift chops again and forgets the points moved. The region stays with the sample until another is loaded; it is not kept over a restart.
+- **LAZY**: the lowest key (F) plays the whole sample (the region): turning to LAZY, or coming into the CHOP view with LAZY chosen, makes it so at once, and the other keys keep their points until the first tap. Leaving the view, the lowest key becomes the head of the chop, from the start to the first cut (where the second key starts); left with no tap, it is put back as it was. Play it and tap other keys while it plays: each tap is a cut, moved back onto the hit it meant (60 ms before the tap to 10 ms after; fingers are late), or onto a zero crossing when there is none. The slices go onto the keys from the second key up. A tap while the lowest key is silent plays its key as usual.
 - With fewer slices than keys, the slices repeat up the keyboard.
 - The CHOP view writes only the keys' start and end, and the play mode when you set one. Pitch, direction, pan, attack and gain stay as each key had them.
 - A play mode you set by hand on a key (TE's orange knob on the page, or a paste) stays at the next chop.
@@ -86,17 +99,26 @@ Hold a key and press lift: that key's settings are copied (its points, pitch, pl
 
 The unit keeps a kit's points with the sound. When the page has written points (a chop, an undo, a paste, a snap), then at your next press of a key under the screen, a knob's click or a mode key, drumchop copies the 24 keys into the sound's record (the unit's own copy, the one its drum page makes after every edit of a key) and asks the unit to keep the drum sound. After a drop the keep waits until the memory past the cut is silent. Leave the CHOP view with the orange click before you switch off.
 
+## New in version 16
+
+From a user's feedback:
+
+- **LAZY kept the lowest key whole.** After a LAZY chop, back in the KEY view, the lowest key played the whole sample instead of stopping where the second key starts. Now it is the head of the chop, from the region's start to the first cut; with no tap, the key is put back. EVEN, TRANSIENT and BEAT had no such fault.
+- **Move the cuts** in the CHOP view (shift + blue picks, shift + orange moves) and **trim before chopping** (shift + ochre, shift + grey). Nothing is cut out of the sample.
+- **One key's value onto every key**: every knob held, with and without shift (the table above). Snapping every key moved to the ochre or grey knob held.
+- **DARK MODE**, an option.
+
 ## New since version 9
 
 - **The KEY view is TE's page.** The wave, the strip, a mono sound's single panel, the rulers, the pan needle, the shift header (ATTACK, RELEASE or ATT+REL with its number), the attack's ramp and the ease into a zoom are drawn as TE's own drum sampler page draws them. The wave follows the key's gain.
 - **Another drum sound's wave shows at once**, and the page's first frame after a start is the finished page.
-- **Pitch to all keys** (the blue knob held 0.5 s) and **snap all keys** (shift + the orange knob held 0.5 s). Neither has an undo.
+- **Pitch to all keys** (the blue knob held 0.5 s) and **snap all keys** (version 15: shift + the orange knob held 0.5 s; version 16: the ochre or grey knob held). Neither has an undo.
 - **DRUM closes the CHOP view**, keeping the chop.
 - A kit picked again in the list after a chop forgets the play modes the chop set.
 
 ## Risks
 
-- drumchop writes the drum sound's key points, play modes and pitch into the sound, and asks the unit to keep it. **Back up your kits before you start** (disk mode, copy the folder `drum`). Pitch to all keys and snap all keys have no undo: pick the kit again in the list to get its saved points back, or keep a copy.
+- drumchop writes the drum sound's key points, play modes and pitch into the sound, and asks the unit to keep it. **Back up your kits before you start** (disk mode, copy the folder `drum`). The holds (a value onto every key, every key snapped) have no undo: pick the kit again in the list to get its saved points back, or keep a copy.
 - A drop clears the drum sound's memory past the cut (above). That sound's old sample is gone from it.
 - It is a pack for one firmware, OS 1.7.3+0. On any other the loader leaves it out.
 
@@ -124,9 +146,9 @@ Untick drumchop on the install page, or delete `packs/drumchop.pack` in disk mod
 
 ## What was tested
 
-- **On a unit:** drumchop 15 runs on the author's OP-1 Field and plays and sounds right there. This repository's file is that build with three dev log lines taken out.
-- **In an emulator** of the unit ([op1emu](https://github.com/atticusmas/op1emu), running the unit's own firmware): this file and the build on the unit give the same screen, byte for byte, on the hold, snap and DRUM gestures; earlier versions went through soaks and every gesture of the CHOP view (`QA.md`).
-- **On a computer:** `tests/run_tests.sh`: 17,984,650 host checks and 16,768 page checks, 0 failed, under the sanitizers.
+- **On a unit:** drumchop 16 runs on the author's OP-1 Field and works there. This repository's file is that build, byte for byte.
+- **In an emulator** of the unit ([op1emu](https://github.com/atticusmas/op1emu), running the unit's own firmware): every new gesture in light and dark (each hold, the points, the trim, LAZY's lowest key), the knobs of the CHOP view with and without shift, a 5-minute run of seeded random gestures on the unit's timing, and two starts against version 15 (with DARK MODE off the page is version 15's pixel for pixel); earlier versions went through soaks and every gesture of the CHOP view (`QA.md`).
+- **On a computer:** `tests/run_tests.sh`: 17,984,650 host checks and 16,995 page checks, 0 failed, under the sanitizers.
 
 ## Known limits
 
@@ -136,7 +158,7 @@ Untick drumchop on the install page, or delete `packs/drumchop.pack` in disk mod
 
 ## Size
 
-About 74 KB on the disk (`drumchop.pack`, 73,898 bytes, SHA-256 `6509b99a68b33857e8fe438eeeaa0663a1367cf9eccc097065215bbeac6d3d0d`). 70,760 bytes of pack room (body 51,492 + lists 19,268). 160 KiB of working memory, from the unit's spare memory.
+About 81 KB on the disk (`drumchop.pack`, 80,926 bytes, SHA-256 `b7a97e1c4bb60ac80f2ed062739823ca1a55dd16bcf2c31dfe976d08640c5510`). 77,788 bytes of pack room (body 56,708 + lists 21,080). 160 KiB of working memory, from the unit's spare memory.
 
 ## What it reads and writes of the firmware
 

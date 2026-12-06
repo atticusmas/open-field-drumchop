@@ -9,7 +9,7 @@
 .global op1f_art_drumchop
 .type op1f_art_drumchop, STT_OBJECT
 op1f_art_drumchop:
-    .long 0x31545241, 1, 3042, 15
+    .long 0x31545241, 1, 3042, 16
     .ascii "drumchop"
     .fill 8, 1, 0
 .global op1f_art_drumchop_path

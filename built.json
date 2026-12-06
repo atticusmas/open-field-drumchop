@@ -2,8 +2,8 @@
  "about": "The size and SHA-256 drumchop.pack must have. build.py holds each build to them; build.py --update writes them anew.",
  "files": {
   "drumchop.pack": {
-   "bytes": 73898,
-   "sha256": "6509b99a68b33857e8fe438eeeaa0663a1367cf9eccc097065215bbeac6d3d0d"
+   "bytes": 80926,
+   "sha256": "b7a97e1c4bb60ac80f2ed062739823ca1a55dd16bcf2c31dfe976d08640c5510"
   }
  }
 }

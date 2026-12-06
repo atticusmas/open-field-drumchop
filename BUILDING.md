@@ -4,7 +4,7 @@ drumchop is built the way any pack by anyone is built: with open-field's own too
 
 ## What you need
 
-- A checkout of [open-field](https://github.com/LaP0573/open-field) that has the commit `open-field.json` names (`0a202aac2d72c55020e55896beda54d669dd63bd`, on open-field's `main`). It does not have to stand at that commit: the build takes the files out of the checkout's history with `git archive`.
+- A checkout of [open-field](https://github.com/LaP0573/open-field) that has the commit `open-field.json` names (`8ea4efc1a1c6dbfcadd0fcb54fca6579efd80d56`, on open-field's `main`). It does not have to stand at that commit: the build takes the files out of the checkout's history with `git archive`.
 - The toolchain in that checkout's folder `open-xy/`. open-field's [docs/build.md](https://github.com/LaP0573/open-field/blob/main/docs/build.md) says how to get it. Or name another folder with `--open-xy`.
 - Python 3.10 or later. The build uses the standard library only.
 
@@ -19,8 +19,8 @@ python -I build.py --open-field ../open-field
 It builds into `out/` (the folder must be new or empty; name another with `--out`), and prints:
 
 ```
-the same  drumchop.pack    42526 bytes  93082c9a2cbf1f4d389beba9173d7e8e577c20397ab42ecaa20f9adcb1799073
-room: 39428 bytes of pack room (body 27856 + lists 11572)
+the same  drumchop.pack    80926 bytes  b7a97e1c4bb60ac80f2ed062739823ca1a55dd16bcf2c31dfe976d08640c5510
+room: 77788 bytes of pack room (body 56708 + lists 21080)
 ```
 
 `the same` means the file came out byte for byte as `built.json` keeps it, and as `drumchop.pack` at the top of this repository is. It answers 0 then, 1 when the file differs, and 2 when it could not build. The full log of each step is `out/build.log`. After a change to the sources, `--update` writes `built.json` and `drumchop.pack` anew.

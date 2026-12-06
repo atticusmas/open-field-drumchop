@@ -31,7 +31,7 @@ op1f_card_drumchop_drum_engine:
 .global op1f_card_drumchop
 .type op1f_card_drumchop, STT_OBJECT
 op1f_card_drumchop:
-    .long 0x44524143, 64, 10, 15
+    .long 0x44524143, 64, 10, 16
     .ascii "drumchop"
     .fill 8, 1, 0
     .long drumchop_frame
@@ -79,7 +79,7 @@ op1f_card_drumchop_ask_2:
     .long 0
     .long 0
     .long 0
-    .long 1
+    .long 2
     .ascii "kits"
     .fill 12, 1, 0
     .long 513
@@ -93,5 +93,16 @@ op1f_card_drumchop_ask_2:
     .fill 8, 1, 0
     .fill 8, 1, 0
     .fill 8, 1, 0
-    .fill 588, 1, 0
+    .ascii "dark mode"
+    .fill 7, 1, 0
+    .long 512
+    .fill 8, 1, 0
+    .fill 8, 1, 0
+    .fill 8, 1, 0
+    .fill 8, 1, 0
+    .fill 8, 1, 0
+    .fill 8, 1, 0
+    .fill 8, 1, 0
+    .fill 8, 1, 0
+    .fill 504, 1, 0
 .size op1f_card_drumchop_ask_2, .-op1f_card_drumchop_ask_2

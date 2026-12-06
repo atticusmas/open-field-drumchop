@@ -287,13 +287,16 @@ def fmt3(v):
 
 
 # The chop header's places (ours): the words each can hold at their widest, for the layout check.
-MODES = ('transient', 'even', 'beat', 'lazy')
-AMOUNTS = ('sens 99', '24 parts', '1/32', '1/16', '1/8', '1/4', '1/2', '1 bar', '2 bars', 'taps 23', 'tap a key')
-MAPS = ('order', 'sort', 'shuffle')
+MODES = ('transient', 'even', 'beat', 'lazy', 'point 23', 'point 18')   # version 16: with shift, the point picked
+AMOUNTS = ('sens 99', '24 parts', '1/32', '1/16', '1/8', '1/4', '1/2', '1 bar', '2 bars', 'taps 23', 'tap a key',
+           '19.99 s', '20.00 s', '18.88 s')                                    # the trim's start
+MAPS = ('order', 'sort', 'shuffle', '20.00 s', '18.88 s')                  # and its end
 FOURTH = ('keep',)
 MESSAGES = ('analysing', 'no sample', 'too short', 'nothing lifted', 'drop refused', 'dropping', 'undone', 'copied',
             'pasted', 'nothing copied', 'busy, again', 'disk mode', 'kept', 'snapped', 'first 20 s', 'first 12 s',
-            'cut too long', 'not drum chop', 'drop failed', 'not now, again')
+            'cut too long', 'not drum chop', 'drop failed', 'not now, again', 'pitch to all keys', 'snapped all keys',
+            'direction to all keys', 'pan to all keys', 'attack to all keys', 'release to all keys', 'att+rel to all keys',
+            'play mode to all keys', 'gain to all keys')
 C1, C2, C3, K4, MS = (7, 10), (150, 10), (300, 10), (474, 10), (7, 10)
 
 

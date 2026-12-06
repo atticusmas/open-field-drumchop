@@ -1,5 +1,15 @@
 # What was tested, and how
 
+## Version 16
+
+`drumchop.pack`, sha256 `b7a97e1c4bb60ac80f2ed062739823ca1a55dd16bcf2c31dfe976d08640c5510`: the build that runs on the author's unit, byte for byte (it carries no dev log lines to take out).
+
+- **On a unit:** it runs on the author's OP-1 Field and works there.
+- **On a computer:** `tests/run_tests.sh`: `host_test` 17,984,650 checks, `page_test` 16,995 checks, 0 failed, under the sanitizers. The new checks (LAZY's lowest key, the points, the trim, every hold, DARK MODE) fail on version 15's code and pass on 16's.
+- **In the emulator** (the author's set of packs, the unit's timing): every new gesture in light and dark, each hold's log line, sound checked; the CHOP view's eight knob gestures (plain and shift, light and dark); a 5-minute run of seeded random gestures (38 holds, no error from drumchop, no stall); two starts against version 15, the same pixel for pixel with DARK MODE off. A redrawn frame costs about 4-5 ms more in dark than in light; a held frame costs nothing more.
+
+The rest of this page is about version 9 and earlier.
+
 drumchop 9 (`drumchop.pack`, sha256 `93082c9a2cbf1f4d389beba9173d7e8e577c20397ab42ecaa20f9adcb1799073`). The emulator is the author's [op1emu](https://github.com/atticusmas/op1emu), which runs the unit's own firmware (OS 1.7.3); the unit's files are the author's own and are not here.
 
 ## On a computer

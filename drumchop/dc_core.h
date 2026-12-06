@@ -157,7 +157,7 @@ static inline s32 fl_trunc(fl x) {                       // toward 0; |x| under 
 
 // ---------------------------------------------------------------- the drum sampler's key wave (version 11)
 // How TE's drum sampler page draws a key's wave (OS 1.7.3+0, read 2026-12-02 and held against its page in the
-// emulator pixel for pixel; research/knowledge/os/drum-sampler.md, "How the page draws the key's wave"):
+// stock page pixel for pixel; research/knowledge/os/drum-sampler.md, "How the page draws the key's wave"):
 // - the view: the key's in and out as fractions of the sound's capacity, each divided by 32767 / 32768, widened by a
 //   tenth of their span each side (cut at 0 and 1); the in and out zooms: the point (the record's word / 2^31) less and
 //   plus 237 / capacity (474 frames over the panel's 474 columns);
@@ -207,7 +207,7 @@ static inline void te_ease(fl ka, fl kb, fl ta, fl tb, fl& t, u32 dt_ms, fl& a, 
     t = fl_add(fl_scale2(fl_of_int((s32)dt_ms), -9), t);       // (ms / 1024) x 2: both exact
 }
 // Version 12: TE's fade (the attack, or the release, by the fade mode: the direction word's two low bits) on its page,
-// read at its draw (OS 1.7.3+0) and held against its page in the emulator. In 1024ths of the view, from the in's and the
+// read at its draw (OS 1.7.3+0) and held against its page on a running unit model. In 1024ths of the view, from the in's and the
 // out's shares i and o (not cut): L = ((((o - i) x k) >> 10) x 409) >> 10, k the attack as a float x 1024 cut; the
 // attack's range [i, i + L) (mode 0 or 2), the release's [o - L, o) (mode 1 or 2). A column c (of 474) lies in a range
 // [x0, x1) when 474 x0 <= 1024 c < 474 x1; its share f = ((1024 c / 474 - x0) << 10) / (x1 - x0); the panel's rows from
@@ -459,11 +459,14 @@ static inline int cuts_add(Cuts& c, u32 f, u32 gap) {
 
 // TRANSIENT: the onsets at least as strong as `sens` (0..99) asks, the strongest first, at most 24 slices, none
 // closer than `gap` frames; the sample's start is always the first cut.
-static inline void chop_transient(const Analysis& a, u32 sens, u32 gap, Cuts& c) {
+// Version 16: only inside the region [lo, hi) (the CHOP view's trim; the whole sample by default, the same cuts as
+// before): its start the first cut, the strongest onset inside it the measure of sens.
+static inline void chop_transient(const Analysis& a, u32 sens, u32 gap, Cuts& c, u32 lo = 0u, u32 hi = 0xffffffffu) {
     c.n = 0;
-    cuts_add(c, 0, 0);
+    if (hi > a.frames) hi = a.frames;
+    cuts_add(c, lo, 0);
     u32 top = 0;
-    for (u32 i = 0; i < a.ncands; ++i) if (a.cands[i].strength > top) top = a.cands[i].strength;
+    for (u32 i = 0; i < a.ncands; ++i) if (a.cands[i].frame >= lo && a.cands[i].frame < hi && a.cands[i].strength > top) top = a.cands[i].strength;
     if (top == 0) return;
     // the threshold: the strongest at sens 0, falling with the square of the sensitivity to a 400th of it at 99
     const u32 s = sens > 99u ? 99u : sens;
@@ -481,7 +484,7 @@ static inline void chop_transient(const Analysis& a, u32 sens, u32 gap, Cuts& c)
         }
         if (best == 0xffffffffu) break;
         taken[best >> 5] |= 1u << (best & 31u);
-        if (a.cands[best].frame + gap >= a.frames) continue;
+        if (a.cands[best].frame < lo || a.cands[best].frame + gap >= hi) continue;
         cuts_add(c, a.cands[best].frame, gap);
     }
 }
