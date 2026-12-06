@@ -1,5 +1,7 @@
 # drumchop
 
+[![Ko-fi: tips welcome](https://img.shields.io/badge/Ko--fi-tips%20welcome-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/antinomicus)
+
 The OP-1 Field's drum sampler, souped up. Load any kit and T1 is the drum sampler's own page, working as it always does, with a chop of the kit's sample onto the 24 keys one click away, and a lifted tape cut dropped straight in and chopped.
 
 drumchop is a pack for [open-field](https://github.com/LaP0573/open-field), on an OP-1 Field running **OS 1.7.3** (the original release, `1.7.3+0`).
